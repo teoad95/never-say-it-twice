@@ -7,7 +7,7 @@ You don't run anything. You talk to Claude as usual, and the plugin works throug
 ## Install
 
 ```
-/plugin install never-say-it-twice --marketplace tadamantidis/never-say-it-twice
+/plugin install never-say-it-twice --marketplace teoad95/never-say-it-twice
 ```
 
 Or try it from a clone without installing:
