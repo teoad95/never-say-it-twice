@@ -1,0 +1,247 @@
+"""Regression tests for solution/scripts/nsit.py. No model calls (NSIT_NO_MODEL=1).
+
+    python3 -m unittest discover -s tests -v
+"""
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+os.environ["NSIT_NO_MODEL"] = "1"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "solution", "scripts"))
+import nsit  # noqa: E402
+
+MIGRATION = "backend/app/alembic/versions/0001_init.py"
+
+
+def sh(root, *args):
+    subprocess.run(args, cwd=root, check=True, capture_output=True,
+                   env=dict(os.environ, GIT_AUTHOR_NAME="Ana", GIT_AUTHOR_EMAIL="a@example.com",
+                            GIT_COMMITTER_NAME="Ana", GIT_COMMITTER_EMAIL="a@example.com"))
+
+
+class Repo(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        sh(self.root, "git", "init", "-q", "-b", "main")
+        sh(self.root, "git", "config", "user.name", "Ana")
+        for f in (MIGRATION, "backend/app/core/config.py", "frontend/src/login.tsx", "README.md"):
+            os.makedirs(os.path.join(self.root, os.path.dirname(f) or "."), exist_ok=True)
+            with open(os.path.join(self.root, f), "w") as fh:
+                fh.write("x = 1\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "init")
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def add(self, text, **kw):
+        with nsit.store_txn(self.root) as store:
+            rule, _ = nsit.new_rule(store, self.root, text, **kw)
+        return rule["id"]
+
+    def hook(self, name, **inp):
+        inp.setdefault("session_id", "t1")
+        inp.setdefault("cwd", self.root)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            nsit.HOOKS[name](inp, self.root)
+        out = buf.getvalue().strip()
+        return json.loads(out) if out else {}
+
+    def edit(self, path, tool="Edit"):
+        return self.hook("pre-tool", tool_name=tool, tool_input={"file_path": os.path.join(self.root, path)})
+
+    def rule(self, rid):
+        with nsit.store_txn(self.root, write=False) as store:
+            return nsit.get_rule(store, rid)
+
+    def read(self, path):
+        with open(os.path.join(self.root, path)) as f:
+            return f.read()
+
+
+class Matching(unittest.TestCase):
+    def test_globs(self):
+        self.assertTrue(nsit.path_matches("backend/app/alembic/versions/a.py", ["backend/app/alembic/versions/*.py"]))
+        self.assertFalse(nsit.path_matches("backend/app/alembic/env.py", ["backend/app/alembic/versions/*.py"]))
+        self.assertTrue(nsit.path_matches("frontend/src/a/b.tsx", ["frontend/**"]))
+        self.assertTrue(nsit.path_matches("frontend/src/a/b.tsx", ["frontend"]))
+        self.assertTrue(nsit.path_matches("src/x.ts", ["src/**/*.{ts,tsx}"]))
+        self.assertFalse(nsit.path_matches("backend/x.py", ["frontend/**"]))
+
+    def test_read_only_commands_are_not_fixes(self):
+        self.assertTrue(nsit.read_only("cat package.json | grep lint; ls"))
+        self.assertTrue(nsit.read_only("cd frontend && git status"))
+        self.assertFalse(nsit.read_only("cd frontend && npx biome check ./"))
+
+
+class Secrets(unittest.TestCase):
+    def test_redacts_known_formats(self):
+        for s in ("sk-ant-api03-abcdefghijklmnopqrstuv", "ghp_" + "a" * 36, "AKIAABCDEFGHIJKLMNOP",
+                  "Bearer abcdefghijklmnopqrstuvwxyz", "postgres://user:hunter2pass@db/x"):
+            self.assertNotIn(s.split("://")[-1].split("@")[0][-8:], nsit.redact(f"use {s} now"))
+        self.assertEqual(nsit.redact("API_TOKEN=abc123xyz"), "API_TOKEN=[secret]")
+
+    def test_redacts_env_file_values(self):
+        root = tempfile.mkdtemp()
+        with open(os.path.join(root, ".env"), "w") as f:
+            f.write("POSTGRES_PASSWORD=s3cr3t-value\n")
+        self.assertEqual(nsit.redact("the db pass is s3cr3t-value", root), "the db pass is [secret]")
+        shutil.rmtree(root)
+
+
+class Jobs(Repo):
+    def test_rule_rendered_with_who_when_why(self):
+        self.add("Use pnpm, not npm", why="the lockfile is pnpm-lock.yaml")
+        md = self.read("CLAUDE.md")
+        self.assertIn("Use pnpm, not npm Why: the lockfile is pnpm-lock.yaml.", md)
+        self.assertIn("(Ana, ", md)
+
+    def test_no_duplicates_and_block_is_replaced_not_appended(self):
+        self.add("Use pnpm, not npm")
+        self.add("use PNPM, not npm!")
+        self.add("Run ruff before committing")
+        md = self.read("CLAUDE.md")
+        self.assertEqual(md.count(nsit.BLOCK_START), 1)
+        self.assertEqual(md.lower().count("use pnpm"), 1)
+
+    def test_scoped_rule_goes_to_rules_dir_not_claude_md(self):
+        self.add("Never edit existing migrations", paths=["backend/app/alembic/versions/*.py"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "CLAUDE.md")))
+        files = os.listdir(os.path.join(self.root, nsit.RULES_DIR))
+        self.assertEqual(len(files), 1)
+        self.assertIn('paths:\n  - "backend/app/alembic/versions/*.py"', self.read(os.path.join(nsit.RULES_DIR, files[0])))
+
+    def test_scoped_rule_shown_once_and_only_in_scope(self):
+        self.add("Login page uses the new form kit", paths=["frontend/**"])
+        self.assertEqual(self.edit("backend/app/core/config.py"), {})
+        out = self.edit("frontend/src/login.tsx", tool="Read")
+        self.assertIn("form kit", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.edit("frontend/src/login.tsx"), {})  # once per session
+
+    def test_task_rule_only_for_that_task(self):
+        self.add("Run the smoke tests before deploying", keywords=["deploy"])
+        self.assertEqual(self.hook("user-prompt", prompt="rename the user model"), {})
+        out = self.hook("user-prompt", prompt="let's deploy to staging")
+        self.assertIn("smoke tests", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_reminds_then_blocks(self):
+        rid = self.add("Never edit existing migrations", paths=["backend/app/alembic/versions/*.py"],
+                       forbid={"tool": "edit", "path_glob": "backend/app/alembic/versions/*.py"})
+        new = self.edit("backend/app/alembic/versions/0002_new.py", tool="Write")
+        self.assertNotIn("permissionDecision", new.get("hookSpecificOutput", {}))  # a new migration is fine
+        for _ in range(nsit.BLOCK_AFTER):
+            out = self.edit(MIGRATION)
+            self.assertIn("STOP", out["hookSpecificOutput"]["additionalContext"])
+        out = self.edit(MIGRATION)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("agreed by Ana", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.rule(rid)["enforce"], "block")
+
+    def test_blocked_command(self):
+        self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
+        for _ in range(nsit.BLOCK_AFTER):
+            self.hook("pre-tool", tool_name="Bash", tool_input={"command": "npm install"})
+        out = self.hook("pre-tool", tool_name="Bash", tool_input={"command": "npm install"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(self.hook("pre-tool", tool_name="Bash", tool_input={"command": "bun install"}), {})
+
+    def test_forget_unblocks(self):
+        rid = self.add("Never touch config", forbid={"tool": "edit", "path_glob": "backend/app/core/config.py"})
+        out = self.hook("user-prompt", prompt=f"/never-say-it-twice:forget {rid}")
+        self.assertIn(f"Forgot #{rid}", out["hookSpecificOutput"]["additionalContext"])
+        for _ in range(4):
+            self.assertEqual(self.edit("backend/app/core/config.py"), {})
+
+    def test_ends_when_branch_merged(self):
+        rid = self.add("Leave the login page alone", paths=["frontend/src/login.tsx"],
+                       until={"type": "branch_merged", "value": "redesign", "text": "the redesign is merged"})
+        sh(self.root, "git", "checkout", "-qb", "feature/redesign")
+        with open(os.path.join(self.root, "frontend/src/login.tsx"), "a") as f:
+            f.write("y = 2\n")
+        sh(self.root, "git", "commit", "-qam", "redesign")
+        sh(self.root, "git", "checkout", "-q", "main")
+        self.assertEqual(self.rule(rid)["status"], "active")
+        self.hook("user-prompt", prompt="hello")
+        self.assertEqual(self.rule(rid)["status"], "active")  # not merged yet
+        sh(self.root, "git", "merge", "-q", "--no-ff", "feature/redesign", "-m", "merge")
+        out = self.hook("user-prompt", prompt="hello")
+        self.assertIn("no longer applies", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.rule(rid)["status"], "expired")
+        self.assertFalse(os.path.isdir(os.path.join(self.root, nsit.RULES_DIR)))
+
+    def test_ends_after_date(self):
+        rid = self.add("Code freeze on deploy scripts", until={"type": "date", "value": "2020-01-01"})
+        keep = self.add("Freeze until today included", until={"type": "date", "value": nsit.today()})
+        self.hook("session-start", source="startup")
+        self.assertEqual(self.rule(rid)["status"], "expired")
+        self.assertEqual(self.rule(keep)["status"], "active")
+
+    def test_follows_moved_files_in_rules_and_claude_md(self):
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- Settings live in `backend/app/core/config.py`.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        rid = self.add("When you change backend/app/core/config.py update .env.example",
+                       paths=["backend/app/core/config.py"], anchors=["backend/app/core/config.py"])
+        sh(self.root, "git", "mv", "backend/app/core/config.py", "backend/app/core/settings.py")
+        sh(self.root, "git", "commit", "-qm", "mv")
+        self.hook("session-start", source="startup")
+        self.assertIn("backend/app/core/settings.py", self.rule(rid)["text"])
+        self.assertEqual(self.rule(rid)["paths"], ["backend/app/core/settings.py"])
+        self.assertIn("`backend/app/core/settings.py`", self.read("CLAUDE.md"))
+
+    def test_flags_gone_anchor_as_stale(self):
+        rid = self.add("Keep README.md short", anchors=["README.md"])
+        os.remove(os.path.join(self.root, "README.md"))
+        out = self.hook("session-start", source="startup")
+        self.assertIn("may be stale", out["hookSpecificOutput"]["additionalContext"])
+        self.assertTrue(self.rule(rid).get("stale"))
+
+    def test_guessed_anchor_is_dropped(self):
+        rid = self.add("Use bun", anchors=["frontend/bun.lock", "README.md"])
+        self.assertEqual(self.rule(rid)["anchors"], ["README.md"])
+
+    def test_contradicted_claude_md_line_is_replaced(self):
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- Use npm for the frontend.\n")
+        with nsit.store_txn(self.root) as store:
+            nsit.apply_actions(self.root, store, [{"op": "add", "text": "Use bun for the frontend",
+                                                   "claude_md_line": 2, "paths": []}], "we use bun now")
+        md = self.read("CLAUDE.md")
+        self.assertNotIn("npm", md)
+        self.assertEqual(md.count("Use bun for the frontend"), 1)  # in place, not also in the block
+
+    def test_replace_ends_old_rule(self):
+        old = self.add("Use npm")
+        with nsit.store_txn(self.root) as store:
+            nsit.apply_actions(self.root, store, [{"op": "replace", "id": old, "text": "Use bun"}], "bun now")
+        self.assertEqual(self.rule(old)["status"], "replaced")
+        md = self.read("CLAUDE.md")
+        self.assertIn("Use bun", md)
+        self.assertNotIn("Use npm", md)
+
+    def test_failure_is_stored_redacted(self):
+        self.hook("post-tool-failure", tool_name="Bash", tool_input={"command": "TOKEN=ghp_" + "b" * 36 + " ./deploy"},
+                  error="Exit code 1\nauth failed")
+        state = self.read(os.path.join(nsit.STORE_DIR, ".state", "session-t1.json"))
+        self.assertNotIn("bbbbbbbb", state)
+
+    def test_secret_never_stored(self):
+        self.hook("user-prompt", prompt="/never-say-it-twice:remember always use the key sk-ant-api03-" + "q" * 30)
+        for dirpath, _, names in os.walk(self.root):
+            if ".git" in dirpath:
+                continue
+            for n in names:
+                with open(os.path.join(dirpath, n), errors="ignore") as f:
+                    self.assertNotIn("qqqqqqqq", f.read(), os.path.join(dirpath, n))
+
+
+if __name__ == "__main__":
+    unittest.main()

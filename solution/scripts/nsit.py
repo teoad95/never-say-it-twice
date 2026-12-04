@@ -320,6 +320,14 @@ def path_matches(relpath, globs):
     return False
 
 
+def forbid_globs(rule):
+    """Files a rule forbids changing: its forbid glob(s), or its scope when it has none. Not both: the scope
+    can name the files to change instead ("edit the .mjml sources, not the generated .html")."""
+    g = (rule.get("forbid") or {}).get("path_glob") or []
+    g = [g] if isinstance(g, str) else list(g)
+    return g or list(rule.get("paths") or [])
+
+
 def command_matches(cmd, regex):
     if not regex:
         return False
@@ -603,7 +611,7 @@ def maintain(root, store):
             t, v = u.get("type"), (u.get("value") or "").strip()
             done = False
             if t == "date" and v:
-                done = today() >= v[:10]
+                done = today() > v[:10]  # "until Friday" includes Friday
             elif t == "branch_merged" and v:
                 done = branch_merged(root, v)
             elif t == "file_exists" and v:
@@ -643,7 +651,8 @@ def update_mention(rule, old, new):
     rule["paths"] = [p.replace(old, new) for p in rule["paths"]]
     rule["anchors"] = [new if a.rstrip("/") == old else a for a in rule["anchors"]]
     if rule.get("forbid") and rule["forbid"].get("path_glob"):
-        rule["forbid"]["path_glob"] = rule["forbid"]["path_glob"].replace(old, new)
+        g = rule["forbid"]["path_glob"]
+        rule["forbid"]["path_glob"] = [x.replace(old, new) for x in g] if isinstance(g, list) else g.replace(old, new)
     rule.pop("stale", None)
     rule.setdefault("history", []).append({"at": iso(), "what": f"updated: {old} moved to {new}"})
 
@@ -697,6 +706,13 @@ def capture_prompt(root, store, prompt, explicit):
                       if l.strip() and not l.startswith("<!--"))[:4000] or "(none)"
     tree = (git(root, "ls-files") or "").splitlines()
     dirs = sorted({"/".join(p.split("/")[:k]) + "/" for p in tree for k in (1, 2, 3) if p.count("/") >= k})[:150]
+    # real file names the message may be about, so globs match what is actually there
+    # ("docker compose files" here are compose.yml, not docker-compose.yml)
+    stems = {w[:6] for w in re.findall(r"[a-z]{4,}", prompt.lower())} - {"never", "alway", "until", "becaus", "don't",
+                                                                         "there", "their", "about", "which", "should"}
+    files = [f for f in tree if "/" not in f] + \
+            [f for f in tree if "/" in f and any(st in f.lower() for st in stems)]
+    files = files[:80]
     branches = (git(root, "branch", "-a", "--format=%(refname:short)") or "")[:600]
     mode = ("The person explicitly asked to remember it, so save it." if explicit else
             'One-off task requests ("fix this bug", "add a button"), questions and chit-chat are NOT rules: return no actions.')
@@ -708,6 +724,7 @@ a temporary instruction ("leave X alone until Y"), or a correction of how things
 
 Today: {today()}
 Folders in the repo: {", ".join(dirs) or "(unknown)"}
+Files that may be relevant: {", ".join(files) or "(none)"}
 Branches: {branches or "(none)"}
 
 Rules already kept (id: text [scope]):
@@ -732,7 +749,7 @@ Return ONLY a JSON object:
   "keywords": ["<1-3 task words if it only applies to a kind of task, e.g. deploy, release; [] otherwise>"],
   "until": {{"type": "none" | "date" | "branch_merged" | "file_exists" | "file_missing" | "condition", "value": "<YYYY-MM-DD, branch name, or path>", "text": "<the condition in words>"}},
   "anchors": ["<file paths or code identifiers the rule depends on, as written in the repo>"],
-  "forbid": {{"tool": "edit" | "write" | "bash" | "none", "path_glob": "<files it forbids changing>", "command_regex": "<python regex for a shell command it forbids>"}}
+  "forbid": {{"tool": "edit" | "write" | "bash" | "none", "path_glob": ["<every glob of files it forbids changing>"], "command_regex": "<python regex for a shell command it forbids>"}}
 }}]}}
 
 Guidance:
@@ -741,6 +758,7 @@ Guidance:
 - "retire" when the message says a kept rule's condition is met or it no longer applies (e.g. "the redesign is merged").
 - "violated" when the person complains that the assistant broke a kept rule (e.g. "I told you not to touch the migrations").
 - forbid only when the rule forbids a concrete, checkable action: "edit" = changing existing files matching path_glob, "write" = creating or changing them, "bash" = running a command matching command_regex. Otherwise tool "none".
+- Paths must match files that really exist (see the lists above); do not guess file names.
 - Keep paths precise and only as wide as the person meant. Never put secret values (keys, tokens, passwords) in any field.
 - No rule in the message: {{"actions": []}}"""
 
@@ -784,6 +802,11 @@ def apply_actions(root, store, actions, prompt):
             line = a.get("claude_md_line")
             if isinstance(line, int) and replace_claude_md_line(root, line, rule):
                 notes.append(f"CLAUDE.md line {line} said otherwise; I replaced it with rule #{rule['id']}.")
+            tracked = (git(root, "ls-files") or "").splitlines()
+            for g in rule["paths"]:
+                if tracked and not any(path_matches(f, [g]) for f in tracked):
+                    notes.append(f"Note: the scope `{g}` of rule #{rule['id']} matches no file in the repo yet. "
+                                 "If that looks wrong, ask the person which files they meant.")
             notes.append(f"Saved rule #{rule['id']} ({describe_scope(rule)}): \"{rule['text']}\""
                          + (f" Why: {rule['why']}" if rule["why"] else "")
                          + (f" Ends when: {rule['until'].get('text') or rule['until'].get('value')}." if rule.get("until") else ""))
@@ -978,9 +1001,9 @@ def hook_pre_tool(inp, root):
             if f:
                 if f["tool"] == "bash" and cmd:
                     broken = command_matches(cmd, f.get("command_regex"))
-                elif f["tool"] in ("edit", "write") and relpath and tool != "Read" and f.get("path_glob"):
+                elif f["tool"] in ("edit", "write") and relpath and tool != "Read":
                     is_new = tool == "Write" and not os.path.exists(os.path.join(root, relpath))
-                    broken = path_matches(relpath, [f["path_glob"]]) and not (f["tool"] == "edit" and is_new)
+                    broken = path_matches(relpath, forbid_globs(r)) and not (f["tool"] == "edit" and is_new)
             if broken:
                 r["hits"] += 1
                 if r["enforce"] == "block" or r["breaks"] >= BLOCK_AFTER:

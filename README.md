@@ -82,6 +82,14 @@ solution/
   hooks/hooks.json            SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure
   scripts/nsit.py             all the logic; `python3 nsit.py list|show|forget|review|render` works by hand too
   commands/*.md               memory, remember, forget, review
+tests/                        regression tests and the capture check (not part of the installed plugin)
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v          # 21 regression tests, no model calls
+python3 tests/capture_eval.py ../some-git-repo    # 22 prompts through the real model: rule or not, add/replace/retire/broken
 ```
 
 ## Limits
