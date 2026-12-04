@@ -1035,21 +1035,38 @@ def hook_post_tool_failure(inp, root):
         emit("PostToolUseFailure", f"[never-say-it-twice] This failed the way the project already learned (#{r['id']}): {r['text']}")
 
 
-def words(cmd):
-    return {w for w in re.findall(r"[A-Za-z0-9_.:/-]{3,}", cmd) if w not in ("cd", "&&", "the", "run")}
+READ_ONLY = {"cat", "ls", "head", "tail", "grep", "rg", "find", "echo", "which", "pwd", "wc", "less", "file",
+             "type", "env", "printenv", "stat", "tree", "jq", "diff"}
+
+
+def read_only(cmd):
+    """A command that only looks around cannot be the fix for a failure."""
+    for part in re.split(r"&&|\|\||;|\|", cmd):
+        tok = part.strip().split()
+        if not tok or tok[0] == "cd":
+            continue
+        if tok[0] == "git" and len(tok) > 1 and tok[1] in ("status", "log", "diff", "show", "branch", "remote"):
+            continue
+        if tok[0] not in READ_ONLY:
+            return False
+    return True
 
 
 def hook_post_tool(inp, root):
     if inp.get("tool_name") != "Bash":
         return
     cmd = (inp.get("tool_input") or {}).get("command", "")
+    if read_only(cmd):
+        return
     with session_state(root, inp.get("session_id")) as st:
-        fails = [f for f in st.get("failures") or [] if time.time() - f["t"] < 900 and f["cmd"] != cmd]
-        w = words(cmd)
-        related = [f for f in fails if w & words(f["cmd"])]
+        # each failure gets compared with up to 3 later commands that did something; the model judges
+        # whether one of them is the fix (the fix often shares no words with what failed)
+        st["failures"] = [f for f in st.get("failures") or [] if time.time() - f["t"] < 900 and f.get("tries", 0) < 3]
+        related = [f for f in st["failures"] if f["cmd"] != cmd]
         if not related:
             return
-        st["failures"] = [f for f in st["failures"] if f not in related]
+        for f in related:
+            f["tries"] = f.get("tries", 0) + 1
     with store_txn(root, write=False) as store:
         kept = "\n".join(f"#{r['id']}: {r['text']}" for r in active(store)) or "(none)"
     tries = "\n".join(f"- `{f['cmd']}` failed with:\n{f['err']}" for f in related[-3:])
@@ -1060,7 +1077,7 @@ Then this command succeeded:
 
 Does this show a lasting fact about how THIS project works (the right command, script, folder, tool,
 flag or environment to use) that would stop a future session from failing the same way? Ignore typos,
-flaky network errors, and failures that the success did not fix.
+flaky network errors, and failures that the later command did not fix or is unrelated to.
 Rules already kept:
 {kept}
 
@@ -1071,6 +1088,8 @@ or {{"lesson": ""}} if there is nothing worth keeping or it is already kept. Nev
     log(root, f"lesson for {cmd[:80]!r}: {json.dumps(res)[:400]}")
     if not isinstance(res, dict) or not (res.get("lesson") or "").strip():
         return
+    with session_state(root, inp.get("session_id")) as st:
+        st["failures"] = [f for f in st.get("failures") or [] if f["cmd"] not in {r["cmd"] for r in related}]
     regex = (res.get("command_regex") or "").strip()
     if regex and command_matches(cmd, regex):
         regex = ""  # it must not match the command that works
