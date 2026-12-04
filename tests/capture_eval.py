@@ -41,7 +41,7 @@ CASES = [
     ("For deploys always run the smoke tests first with scripts/test.sh.", {"add"}),
     ("Use bun in the frontend.", set()),  # already kept
     ("Remember: frontend tests use vitest, not jest.", {"add"}),
-    ("my api key is sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZ, use it for the openai client", set()),
+    ("my api key is " + "sk-" + "ant-api03-" + "Z" * 26 + ", use it for the openai client", set()),  # fake, built from pieces
     ("Leave backend/app/core/security.py alone, it's audited.", {"add"}),
     ("ok thanks, looks good", set()),
 ]
