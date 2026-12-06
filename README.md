@@ -22,13 +22,13 @@ Requirements: `python3` (3.9 or later, standard library only), `git`, and the `c
 
 | Job | How |
 |---|---|
-| **Remember what was agreed, and why** | A `UserPromptSubmit` hook looks for messages that state a rule ("never…", "from now on…", "until…", "because…"). Claude Haiku turns them into a rule with the reason, where it applies and when it ends. The plugin adds who said it (`git config user.name`), when, and your words. Rules that apply everywhere go into a managed block in `CLAUDE.md`, so every later session loads them. |
+| **Remember what was agreed, and why** | Every message you send is checked for a decision. Messages that sound like a rule ("never…", "from now on…", "until…", "we got burned…", "Anna wants…") are checked right away, so you see what was kept before Claude answers. Everything else ("yes, keep it that way") is checked in the background, with Claude's previous answer as context, and what was kept is shown at the end of the turn. The model writes the rule with the reason, where it applies and when it ends, and who decided it when that's someone else ("Anna from platform"). The plugin adds who said it (`git config user.name`), when, and your words. Rules that apply everywhere go into a managed block in `CLAUDE.md`, so every later session loads them. |
 | **Know when a rule stops applying** | Each rule can end on a date, when a branch is merged ("leave the login page alone until the redesign is merged"), or when a file appears or disappears. The plugin checks this at session start and on every prompt, ends rules whose condition came true, and tells Claude. Saying "the redesign is merged" or "we don't do that any more" also ends the rule. |
-| **Notice when an instruction went stale** | The plugin records the files and code names each rule depends on. When one of them moves (`git mv`, or a rename it can pair up), the plugin rewrites the rule to the new path. The same goes for paths in backticks in the lines people wrote in `CLAUDE.md`. If the target is gone, the rule is flagged and Claude is told to ask you. |
+| **Notice when an instruction went stale** | The plugin records the files and code names each rule depends on. When one of them moves (`git mv`, or a rename it can pair up), the plugin rewrites the rule to the new path. Lines people wrote in `CLAUDE.md` are checked too. Moved paths are rewritten, with or without backticks. Paths, `npm run`/`pnpm`/`yarn`/`bun` scripts, `make` targets and code names (`load_settings()`, `BankRepository`) that no longer exist are flagged, once each. Claude is told to check with you before relying on them. |
 | **Apply a rule only where it belongs** | A rule scoped to folders is written to `.claude/rules/never-say-it-twice/*.md` with `paths:` globs, which Claude Code loads only when Claude touches a matching file. A `PreToolUse` hook also shows the rule the first time Claude reads, edits or writes a matching file in a session. A rule tied to a kind of task ("when we deploy…") is shown only when your prompt is about that task. It's in no file, so it stays out everywhere else. |
 | **Learn from what went wrong** | `PostToolUseFailure` records each failed Bash command (redacted). When a later command works, Haiku decides whether it was the fix and whether the fix is a lasting fact about the project. If it is, the plugin saves a rule, e.g. *"Run frontend lint from `frontend/` with `npx biome check ./`, not `npm run lint` at the root, which needs bun"*. If Claude runs the wrong command again, it gets the lesson back. |
-| **Keep the instructions clean** | The store is the source of truth, and the plugin rebuilds `CLAUDE.md`'s block from it each time, so lines are never just added. A rule that changes an existing one replaces it (the old one is kept as *replaced* in the history). When a new rule contradicts a line someone wrote in `CLAUDE.md`, that line is rewritten in place. Rules that end disappear from the files, and exact duplicates are never added. |
-| **Stop a rule being broken again** | Rules that forbid a checkable action (editing files matching a glob, running a command matching a regex) are enforced in `PreToolUse`. That includes the same change made through the shell: `> file`, `mv`, `cp`, `sed -i`, `tee`, `rm`, while read-only commands and `git checkout -- file` stay allowed. The first two breaks get a loud reminder, and after that the action is **denied** with the rule, the reason, who agreed it and when. Saying "I told you not to touch the migrations" also counts as a break. |
+| **Keep the instructions clean** | The store is the source of truth, and the plugin rebuilds `CLAUDE.md`'s block from it each time, so lines are never just added. A rule that changes an existing one replaces it (the old one is kept as *replaced* in the history). When a new rule contradicts a line someone wrote in `CLAUDE.md`, that line is rewritten in place. Rules that end disappear from the files, and exact duplicates are never added. `/never-say-it-twice:review` also asks the model for duplicates and contradictions across the whole `CLAUDE.md` and the kept rules, and proposes the merged line. |
+| **Stop a rule being broken again** | Rules that forbid a checkable action are enforced in `PreToolUse`: editing files matching a glob, running a command matching a regex, or **adding code** matching a pattern ("never use `print`, use the logger" → `\bprint\(` in `backend/**/*.py`; only code the change adds counts, not what was already there). That includes the same change made through the shell: `> file`, `mv`, `cp`, `sed -i`, `tee`, `rm`, while read-only commands and `git checkout -- file` stay allowed. The first two breaks get a loud reminder, and after that the action is **denied** with the rule, the reason, who agreed it and when. Saying "I told you not to touch the migrations" also counts as a break. |
 
 ### Commands
 
@@ -51,20 +51,20 @@ Everything stays inside your project, so you can read it, diff it and commit it.
 | `.claude/never-say-it-twice/RULES.md` | A readable copy of the store, ended rules included with the reason. |
 | `CLAUDE.md` | One block between `<!-- never-say-it-twice:start -->` and `<!-- never-say-it-twice:end -->` with the rules that apply everywhere. It's rebuilt as a whole each time and never appended to. The plugin also changes two kinds of line outside it: a line a new rule contradicts (rewritten in place), and a backticked path whose file moved (updated to the new path). |
 | `.claude/rules/never-say-it-twice/*.md` | One file per folder scope, with `paths:` frontmatter. |
-| `.claude/never-say-it-twice/.state/` | Session scratch: which rules were shown, recent failures and a debug log. A `.gitignore` there keeps it out of git. |
+| `.claude/never-say-it-twice/.state/` | Session scratch: which rules were shown, recent failures, background-capture results waiting to be shown, and a debug log. A `.gitignore` there keeps it out of git. |
 
 **Secrets are never kept.** Everything passes through a redactor before it's written or sent to the model. The redactor strips known key formats (Anthropic and OpenAI keys, GitHub and npm tokens, AWS keys, Slack tokens, private keys, JWTs, bearer tokens), `NAME=value` pairs whose name says secret, token, password or key, phrases like "the password is …", passwords in URLs, every value in the project's `.env*` files, and every value given to a password, secret, token or key name in its config files (`docker-compose.yml`, `*.yaml`, `*.ini`, `*.toml`…), wherever it appears afterwards, e.g. in a `sqlcmd -P …` command.
 
 ## Network calls
 
-The plugin makes one kind of network call, and only in two situations: when a prompt looks like it states a rule, and when a failed command is followed by one that might be its fix. Then it runs the local `claude` CLI:
+The plugin makes one kind of network call, in three situations: to check a message you send for a decision, to judge whether a command that worked after a failure was its fix, and in `/review` to look for duplicates and contradictions. Then it runs the local `claude` CLI:
 
 ```
 claude -p --model <Model setting, default haiku> --tools "" --max-turns 1 --no-session-persistence --strict-mcp-config \
   --setting-sources "" --settings '{"disableAllHooks": true}' --output-format json
 ```
 
-This sends the (redacted) prompt or command and error, the list of kept rules, and the repo's folder names to Anthropic, using your Claude login. It costs about $0.001 and takes about 3–6 s per call with the default Haiku (pick another model in Settings). The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set the Model setting to `off` (or `NSIT_NO_MODEL=1`) to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
+This sends the (redacted) message and Claude's previous answer, or the command and error, the list of kept rules and the repo's file names to Anthropic, using your Claude login. It costs about $0.001 and takes about 3–6 s per call with the default Haiku (pick another model in Settings). The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set the Model setting to `off` (or `NSIT_NO_MODEL=1`) to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
 
 ## Settings
 
@@ -82,7 +82,7 @@ The same can be set with environment variables, which take precedence: `NSIT_MOD
 ```
 solution/
   .claude-plugin/plugin.json
-  hooks/hooks.json            SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure
+  hooks/hooks.json            SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop
   scripts/nsit.py             all the logic; `python3 nsit.py list|show|forget|review|render` works by hand too
   commands/*.md               memory, remember, forget, review
 tests/                        regression tests and the capture check (not part of the installed plugin)

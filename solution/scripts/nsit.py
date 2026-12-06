@@ -271,7 +271,7 @@ def new_rule(store, root, text, why="", by=None, source="user", paths=None, keyw
         "until": until if until and until.get("type") not in (None, "", "none") else None,
         # only what exists today can go stale later; a guessed path would be flagged at once
         "anchors": [a for a in (anchors or []) if a and (exists(root, a) if looks_like_path(a) else symbol_exists(root, a))],
-        "forbid": forbid if forbid and forbid.get("tool") in ("edit", "write", "bash") else None,
+        "forbid": clean_forbid(forbid),
         "enforce": "remind",
         "breaks": 0,
         "hits": 0,
@@ -281,6 +281,20 @@ def new_rule(store, root, text, why="", by=None, source="user", paths=None, keyw
     store["next_id"] += 1
     store["rules"].append(rule)
     return rule, True
+
+
+def clean_forbid(f):
+    """Keep a forbid only if the plugin can check it: edit/write (file globs), bash (command regex),
+    content (a regex for code that must not be added)."""
+    if not isinstance(f, dict) or f.get("tool") not in ("edit", "write", "bash", "content"):
+        return None
+    for key in {"bash": "command_regex", "content": "content_regex"}.get(f["tool"], "").split():
+        try:
+            if not f.get(key) or re.compile(f[key]).search(""):
+                return None  # missing, or matches everything
+        except re.error:
+            return None
+    return f
 
 
 def retire(rule, status, reason):
@@ -644,11 +658,13 @@ def exists(root, p):
 
 
 def symbol_exists(root, sym):
-    code, _, _ = run(["git", "grep", "-q", "-w", "-F", sym], root)
+    # search the code, not the instructions that mention it
+    code, _, _ = run(["git", "grep", "-q", "-w", "-F", sym, "--", ".", ":!CLAUDE.md", ":!**/CLAUDE.md",
+                      ":!CLAUDE.local.md", ":!.claude"], root)
     return code == 0
 
 
-def maintain(root, store):
+def maintain(root, store, force=False):
     """End rules whose condition came true, follow moved files, flag what went stale.
     Returns notes for Claude (and the person) about what changed."""
     notes = []
@@ -689,7 +705,7 @@ def maintain(root, store):
                     r["stale"] = f"`{a}` is no longer in the code"
                     notes.append(f"Rule #{r['id']} may be stale: `{a}` is no longer in the code. "
                                  f"Ask the person whether to update or drop it: \"{r['text']}\"")
-    notes += check_claude_md(root)
+    notes += check_claude_md(root, store, force)
     return notes
 
 
@@ -705,32 +721,110 @@ def update_mention(rule, old, new):
     rule.setdefault("history", []).append({"at": iso(), "what": f"updated: {old} moved to {new}"})
 
 
-def check_claude_md(root):
-    """Instructions written by people go stale too: fix paths in CLAUDE.md that moved,
-    and flag the ones that are simply gone."""
+PKG_BUILTINS = {"install", "i", "ci", "add", "remove", "rm", "uninstall", "init", "create", "exec", "dlx", "x", "publish",
+                "version", "update", "upgrade", "outdated", "audit", "link", "login", "why", "info", "list", "ls", "run"}
+
+
+def package_scripts(root):
+    """Script names from the project's package.json files, or None when it has none."""
+    files = [f for f in (git(root, "ls-files", "*package.json") or "").splitlines() if "node_modules" not in f][:20]
+    if not files:
+        return None
+    names = set()
+    for f in files:
+        try:
+            names |= set((json.loads(read(os.path.join(root, f)) or "{}").get("scripts") or {}).keys())
+        except ValueError:
+            pass
+    return names
+
+
+def make_targets(root):
+    files = [f for f in (git(root, "ls-files") or "").splitlines() if os.path.basename(f) in ("Makefile", "makefile", "GNUmakefile")]
+    if not files:
+        return None
+    targets = set()
+    for f in files:
+        targets |= set(re.findall(r"(?m)^([A-Za-z0-9_.-]+)\s*:(?!=)", read(os.path.join(root, f)) or ""))
+    return targets
+
+
+def looks_like_symbol(tok):
+    """A code name worth checking: snake_case, CamelCase or call(), not a plain word or an ENV_VAR."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\(\))?", tok) or len(tok.rstrip("()")) < 4 or tok.isupper():
+        return False
+    return tok.endswith("()") or "_" in tok.strip("_") or bool(re.search(r"[a-z][A-Z]", tok))
+
+
+def gone_reason(root, tok, cache):
+    """Why a backticked mention no longer matches the code, or None if it still does."""
+    m = re.match(r"^(npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)", tok)
+    if m and m.group(2) not in PKG_BUILTINS:
+        if "scripts" not in cache:
+            cache["scripts"] = package_scripts(root)
+        if cache["scripts"] is not None and m.group(2) not in cache["scripts"]:
+            return f"there is no `{m.group(2)}` script in package.json any more"
+        return None
+    m = re.match(r"^make\s+([\w.-]+)", tok)
+    if m:
+        if "targets" not in cache:
+            cache["targets"] = make_targets(root)
+        if cache["targets"] is not None and m.group(1) not in cache["targets"]:
+            return f"the Makefile has no `{m.group(1)}` target any more"
+        return None
+    if looks_like_symbol(tok) and not symbol_exists(root, tok.rstrip("()")):
+        return f"`{tok}` is no longer in the code"
+    return None
+
+
+def check_claude_md(root, store=None, force=False):
+    """Instructions written by people go stale too. Moved paths are fixed in place; paths, scripts, make
+    targets and code names that are gone are flagged, once each (every time with force, for /review)."""
     path = claude_md_path(root)
     text = read(path)
     if not text:
         return []
+    flagged = store.setdefault("flagged", {}) if store is not None else {}
     managed = ""
     if BLOCK_START in text and BLOCK_END in text:
         managed = text[text.index(BLOCK_START):text.index(BLOCK_END)]
-    notes, moved, changed = [], None, text
+    notes, moved, changed, cache, seen = [], None, text, {}, set()
+
+    def flag(key, note):
+        seen.add(key)
+        if force or key not in flagged:
+            flagged[key] = today()
+            notes.append(note + " The instruction may be stale; check with the person before relying on it.")
+
     for n, line in enumerate(text.splitlines(), 1):
         if managed and line in managed:
             continue
-        for tok in re.findall(r"`([^`\n]+)`", line):
-            if not looks_like_path(tok) or exists(root, tok) or tok.startswith(("~", "/")):
+        ticked = re.findall(r"`([^`\n]+)`", line)
+        bare = re.sub(r"`[^`\n]*`|https?://\S+", " ", line)
+        paths = [(t, True) for t in ticked] + \
+                [(t, False) for t in re.findall(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,6})(?![\w/])", bare)]
+        for tok, is_ticked in paths:
+            if not looks_like_path(tok) or tok.startswith(("~", "/")):
+                continue
+            if exists(root, tok):
+                flagged.pop(tok, None)
                 continue
             if moved is None:
                 moved = renames(root)
             to = resolve_move(tok.rstrip("/"), moved)
             if to and exists(root, to):
-                changed = changed.replace(f"`{tok}`", f"`{to}`")
+                changed = changed.replace(f"`{tok}`" if is_ticked else tok, f"`{to}`" if is_ticked else to)
                 notes.append(f"CLAUDE.md line {n} pointed at `{tok}`, which moved to `{to}`. I updated the line.")
             elif "/" in tok:
-                notes.append(f"CLAUDE.md line {n} mentions `{tok}`, which no longer exists. "
-                             f"The instruction may be stale; check with the person before relying on it.")
+                flag(tok, f"CLAUDE.md line {n} mentions `{tok}`, which no longer exists.")
+        for tok in ticked:
+            if looks_like_path(tok) and " " not in tok:
+                continue
+            why = gone_reason(root, tok.strip(), cache)
+            if why:
+                flag(tok, f"CLAUDE.md line {n} says `{tok}`, but {why}.")
+            else:
+                flagged.pop(tok, None)
     if changed != text:
         write_if_changed(path, changed)
     return notes
@@ -742,10 +836,33 @@ TRIGGER = re.compile(
     r"(?i)\b(always|never|don'?t|do not|dont|stop|avoid|from now on|going forward|in (?:the )?future|until|unless|"
     r"because|since|prefer|instead|we use|we don'?t|must|should|shouldn'?t|make sure|remember|rule|convention|"
     r"leave .{1,40} alone|no more|wrong|again|told you|no longer|any ?more|is merged|got merged|was merged|"
-    r"ok to|okay to|fine to|allowed|forbidden|not allowed|policy|only use|use .{1,30} not)\b")
+    r"ok to|okay to|fine to|allowed|forbidden|not allowed|policy|only use|use .{1,30} not|"
+    r"burned|bitten|frozen|freeze|owns|owned by|wants|decided|decision|agreed|standard|deprecated|legacy|"
+    r"generated|by hand|keep it|that way|stick to|go with|on hold|off limits|hands off|careful|reserved)\b")
 
 
-def capture_prompt(root, store, prompt, explicit):
+def last_assistant_text(transcript_path):
+    """The assistant's last words before this prompt, so "yes, keep it that way" can be understood."""
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400_000))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(lines):
+        try:
+            m = (json.loads(line).get("message") or {})
+        except ValueError:
+            continue
+        if m.get("role") == "assistant" and isinstance(m.get("content"), list):
+            text = "\n".join(b.get("text", "") for b in m["content"] if b.get("type") == "text").strip()
+            if text:
+                return text
+    return ""
+
+
+def capture_prompt(root, store, prompt, explicit, previous=""):
     rules = "\n".join(f"#{r['id']}: {r['text']} [scope: {describe_scope(r)}]" for r in active(store)) or "(none)"
     cmd = read(claude_md_path(root)) or ""
     if BLOCK_START in cmd and BLOCK_END in cmd:
@@ -785,6 +902,11 @@ Rules already kept (id: text [scope]):
 Lines of CLAUDE.md written by people (line number: text):
 {human}
 
+The assistant's previous message, which the person may be answering ("yes, do that", "keep it that way"):
+<<<
+{previous[-1500:] or "(none)"}
+>>>
+
 The person's message:
 <<<
 {prompt[:4000]}
@@ -801,7 +923,8 @@ Return ONLY a JSON object:
   "keywords": ["<1-3 task words if it only applies to a kind of task, e.g. deploy, release; [] otherwise>"],
   "until": {{"type": "none" | "date" | "branch_merged" | "file_exists" | "file_missing" | "condition", "value": "<YYYY-MM-DD, branch name, or path>", "text": "<the condition in words>"}},
   "anchors": ["<file paths or code identifiers the rule depends on, as written in the repo>"],
-  "forbid": {{"tool": "edit" | "write" | "bash" | "none", "path_glob": ["<every glob of files it forbids changing>"], "command_regex": "<python regex for a shell command it forbids>"}}
+  "forbid": {{"tool": "edit" | "write" | "bash" | "content" | "none", "path_glob": ["<globs of files it covers>"], "command_regex": "<python regex for a shell command it forbids>", "content_regex": "<python regex for code that must not be added>"}},
+  "by": "<name of the person or team the decision comes from, if the message says it is someone else's (e.g. Anna from platform); else empty>"
 }}]}}
 
 Guidance:
@@ -809,7 +932,8 @@ Guidance:
 - If it updates or contradicts a CLAUDE.md line, set claude_md_line so that line gets replaced instead of contradicted.
 - "retire" when the message says a kept rule's condition is met or it no longer applies (e.g. "the redesign is merged").
 - "violated" when the person complains that the assistant broke a kept rule (e.g. "I told you not to touch the migrations").
-- forbid only when the rule forbids a concrete, checkable action: "edit" = changing existing files matching path_glob, "write" = creating or changing them, "bash" = running a command matching command_regex. Otherwise tool "none".
+- forbid only when the rule forbids a concrete, checkable action: "edit" = changing existing files matching path_glob, "write" = creating or changing them, "bash" = running a command matching command_regex, "content" = adding code matching content_regex to files matching path_glob (e.g. "never use print, use the logger" -> content_regex "\\bprint\\(", path_glob ["**/*.py"]; "views must not use db.session" -> "\\bdb\\.session\\b" in the views files). Otherwise tool "none". Regexes must be precise: they must not match code that follows the rule.
+- If the person agrees to something the assistant proposed ("yes, let's always do that"), the rule is what was proposed. A plain "ok", "thanks" or "do it" for a one-off task is not a rule.
 - Paths must match files that really exist (see the lists above); do not guess file names.
 - Cover EVERY file or folder the person named or clearly meant ("views and the API" = both the views
   module and the api module). When in doubt between one file and its folder, list each file.
@@ -834,6 +958,8 @@ def apply_actions(root, store, actions, prompt):
         elif op == "violated" and old and old["status"] == ACTIVE:
             old["breaks"] += 1
             old["history"].append({"at": iso(), "what": "the person said it was broken"})
+            if not old.get("forbid") and clean_forbid(a.get("forbid")):
+                old["forbid"] = clean_forbid(a.get("forbid"))  # now the plugin can catch it itself
             if old["breaks"] >= BLOCK_AFTER and old.get("forbid"):
                 old["enforce"] = "block"
             notes.append(f"The person says rule #{old['id']} was broken ({old['breaks']}x): \"{old['text']}\". "
@@ -852,8 +978,10 @@ def apply_actions(root, store, actions, prompt):
                                  f"now applies to {describe_scope(old)}.")
                     saved.append(f"#{old['id']} updated: {', '.join(changed)}")
                 continue
+            by = (a.get("by") or "").strip()
             rule, is_new = new_rule(
-                store, root, a["text"], a.get("why", ""), source="user", paths=a.get("paths"),
+                store, root, a["text"], a.get("why", ""), by=(f"{by} (via {who(root)})" if by else None),
+                source="user", paths=a.get("paths"),
                 keywords=a.get("keywords"), until=a.get("until"), anchors=a.get("anchors"),
                 forbid=forbid, quote=prompt)
             if not is_new:
@@ -889,7 +1017,7 @@ def update_in_place(root, rule, a, forbid):
         "paths": [p for p in (a.get("paths") or []) if p],
         "keywords": [k.lower() for k in (a.get("keywords") or []) if k],
         "until": a.get("until") if a.get("until") and a["until"].get("type") not in (None, "", "none") else None,
-        "forbid": forbid if forbid and forbid.get("tool") in ("edit", "write", "bash") else None,
+        "forbid": clean_forbid(forbid),
         "why": redact((a.get("why") or "").strip().rstrip("."), root) or rule.get("why"),
     }
     for k, v in fields.items():
@@ -993,14 +1121,49 @@ def listing(store, include_ended=False):
 
 
 def review(root, store):
-    notes = maintain(root, store)
-    out = notes[:] or ["Nothing expired or went stale."]
+    notes = maintain(root, store, force=True)
+    out = notes[:] or ["Nothing expired, moved or went stale."]
+    for r in active(store):
+        if r.get("stale"):
+            out.append(f"Rule #{r['id']} may be stale: {r['stale']}. \"{r['text']}\"")
     quiet = [r for r in active(store) if not r.get("hits") and (r["paths"] or r["keywords"] or r.get("forbid"))
              and (now() - dt.datetime.fromisoformat(r["at"].replace("Z", "+00:00"))).days >= 14]
     for r in quiet:
         out.append(f"Rule #{r['id']} has not come up in {((now() - dt.datetime.fromisoformat(r['at'].replace('Z', '+00:00'))).days)} days: "
                    f"\"{r['text']}\". Consider dropping it with /never-say-it-twice:forget {r['id']}.")
+    out += overlaps(root, store)
     return "\n".join(out) + "\n\n" + listing(store)
+
+
+def overlaps(root, store):
+    """Ask the model for duplicates and contradictions across CLAUDE.md lines people wrote and kept rules."""
+    text = read(claude_md_path(root)) or ""
+    if BLOCK_START in text and BLOCK_END in text:
+        text = text[:text.index(BLOCK_START)] + text[text.index(BLOCK_END) + len(BLOCK_END):]
+    lines = [(n, l) for n, l in enumerate(text.splitlines(), 1) if l.strip() and not l.lstrip().startswith(("#", "<!--"))]
+    rules = active(store)
+    if len(lines) + len(rules) < 2:
+        return []
+    res = ask_model(f"""Below are the instructions an AI coding assistant follows in a project: lines of CLAUDE.md written
+by people, and rules kept by a memory plugin. Find only real problems:
+- "duplicate": two or more say the same thing (one should go, or they should merge into one line)
+- "contradiction": they ask for opposite things
+CLAUDE.md lines:
+{chr(10).join(f"L{n}: {l}" for n, l in lines)[:6000] or "(none)"}
+Kept rules:
+{chr(10).join(f"#{r['id']}: {r['text']}" for r in rules) or "(none)"}
+Return ONLY JSON: {{"findings": [{{"kind": "duplicate" | "contradiction", "lines": [<line numbers>], "rules": [<rule ids>],
+"explain": "<short>", "suggestion": "<the one line that should replace them, or which to keep>"}}]}}
+Return {{"findings": []}} if there are none.""", root)
+    out = []
+    for f in (res or {}).get("findings") or []:
+        where = ", ".join([f"CLAUDE.md line {n}" for n in f.get("lines") or []] + [f"rule #{str(i).lstrip('#')}" for i in f.get("rules") or []])
+        out.append(f"{(f.get('kind') or 'overlap').capitalize()}: {where}. {f.get('explain', '')} "
+                   f"Suggestion: {f.get('suggestion', '')}")
+    if out:
+        out.append("To fix: propose the exact change and wait for the person. CLAUDE.md lines people wrote can be "
+                   "edited directly; a kept rule is changed by the person saying so, or ended with /never-say-it-twice:forget <id>.")
+    return out
 
 
 # ---------------------------------------------------------------- hooks
@@ -1038,9 +1201,96 @@ def hook_session_start(inp, root):
          f"never-say-it-twice: {len(rules)} rule(s)" + (f"; {len(notes)} change(s): " + " | ".join(notes)[:600] if notes else ""))
 
 
+def sid_of(session_id):
+    return re.sub(r"[^A-Za-z0-9_-]", "", session_id or "nosession")[:80]
+
+
+@contextlib.contextmanager
+def pending(root, session_id):
+    """Notes from background captures, waiting to be shown to the person and told to Claude."""
+    os.makedirs(store_path(root, ".state"), exist_ok=True)
+    path = store_path(root, ".state", f"pending-{sid_of(session_id)}.json")
+    with open(store_path(root, ".state", "pending.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path) as f:
+                notes = json.load(f)
+        except (OSError, ValueError):
+            notes = []
+        box = {"notes": notes}
+        yield box
+        with open(path, "w") as f:
+            json.dump(box["notes"], f)
+
+
+def drain(root, session_id):
+    """Take the waiting notes: context for Claude, plus lines the person has not seen yet."""
+    with pending(root, session_id) as box:
+        notes, box["notes"] = box["notes"], []
+    return [c for n in notes for c in n["ctx"]], [m for n in notes if not n.get("shown") for m in n["msg"]]
+
+
+def jobs(root, session_id):
+    d = store_path(root, ".state")
+    try:
+        return [n for n in os.listdir(d) if n.startswith(f"job-{sid_of(session_id)}-")]
+    except OSError:
+        return []
+
+
+def capture(root, prompt, explicit, previous, session_id=None):
+    """Ask the model whether the message holds a rule and apply what it says. Returns (ctx, msg)."""
+    with store_txn(root, write=False) as store:
+        snapshot = json.loads(json.dumps(store))
+    text = re.sub(r"^\s*/(?:never-say-it-twice:)?remember\b", "", prompt).strip()
+    res = ask_model(capture_prompt(root, snapshot, text, explicit, previous), root, timeout=45)
+    actions = res.get("actions") if isinstance(res, dict) else None
+    if actions is None:
+        actions = heuristic_actions(text) if (explicit or os.environ.get("NSIT_NO_MODEL") or MODEL == "off") else []
+    if not actions:
+        return [], [], set()
+    with store_txn(root) as store:
+        notes, saved = apply_actions(root, store, actions, text)
+        new_ids = {r["id"] for r in store["rules"]} - {r["id"] for r in snapshot["rules"]}
+    return notes, (["never-say-it-twice: " + "; ".join(saved)] if saved else []), new_ids
+
+
+def run_capture_job(path):
+    """Background capture (`nsit.py capture-job <file>`): the person is not kept waiting for it."""
+    try:
+        with open(path) as f:
+            job = json.load(f)
+        root = job["root"]
+        ctx, msg, _ = capture(root, job["prompt"], False, job.get("previous", ""))
+        if ctx or msg:
+            with pending(root, job["session_id"]) as box:
+                box["notes"].append({"ctx": ctx, "msg": msg})
+    except Exception as e:  # never let a background job leave noise behind
+        try:
+            log(job["root"], f"capture-job error: {e!r}")
+        except Exception:
+            pass
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def start_capture_job(root, inp, prompt, previous):
+    os.makedirs(store_path(root, ".state"), exist_ok=True)
+    path = store_path(root, ".state", f"job-{sid_of(inp.get('session_id'))}-{time.time():.6f}.json")
+    with open(path, "w") as f:
+        json.dump({"root": root, "session_id": inp.get("session_id"), "prompt": redact(prompt, root),
+                   "previous": redact(previous, root)}, f)
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), "capture-job", path], cwd=root,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 def hook_user_prompt(inp, root):
     prompt = inp.get("prompt") or ""
-    ctx, msg = [], []
+    ctx, msg = drain(root, inp.get("session_id"))  # what a background capture found since the last prompt
     with store_txn(root) as store:
         changes = maintain(root, store)  # e.g. the branch a rule waited for got merged
         ctx += changes
@@ -1049,23 +1299,19 @@ def hook_user_prompt(inp, root):
         if reply is not None:
             emit("UserPromptSubmit", "[never-say-it-twice] Result of the command, show it to the person as is:\n" + reply)
             return
-        explicit = bool(re.match(r"^\s*/(?:never-say-it-twice:)?remember\b", prompt))
-        rules_snapshot = json.loads(json.dumps(store))
-    # the model call runs outside the lock: other hooks must not wait on it
+    explicit = bool(re.match(r"^\s*/(?:never-say-it-twice:)?remember\b", prompt))
+    is_command = prompt.lstrip().startswith("/") and not explicit
     just_saved = set()
-    if explicit or (TRIGGER.search(prompt) and not prompt.lstrip().startswith("/")):
-        text = re.sub(r"^\s*/(?:never-say-it-twice:)?remember\b", "", prompt).strip()
-        res = ask_model(capture_prompt(root, rules_snapshot, text, explicit), root, timeout=45)
-        actions = res.get("actions") if isinstance(res, dict) else None
-        if actions is None:
-            actions = heuristic_actions(text) if (explicit or os.environ.get("NSIT_NO_MODEL") or MODEL == "off") else []
-        if actions:
-            with store_txn(root) as store:
-                notes, saved = apply_actions(root, store, actions, text)
-                just_saved = {r["id"] for r in store["rules"]} - {r["id"] for r in rules_snapshot["rules"]}
+    if not is_command and (explicit or TRIGGER.search(prompt) or len(prompt.split()) >= 2):
+        previous = last_assistant_text(inp.get("transcript_path"))
+        if explicit or TRIGGER.search(prompt):
+            # sounds like a rule: decide now, so the person sees what was kept right away
+            notes, saved, just_saved = capture(root, prompt, explicit, previous)
             ctx += notes
-            if saved:
-                msg.append("never-say-it-twice: " + "; ".join(saved))
+            msg += saved
+        elif not (os.environ.get("NSIT_NO_MODEL") or MODEL == "off"):
+            # anything else may still hold a decision ("yes, keep it that way"): check in the background
+            start_capture_job(root, inp, prompt, previous)
     with store_txn(root) as store, session_state(root, inp.get("session_id")) as st:
         hits = [r for r in active(store) if r["keywords"] and r["id"] not in just_saved
                 and r["id"] not in st["injected"] and keyword_matches(prompt, r["keywords"])]
@@ -1074,8 +1320,24 @@ def hook_user_prompt(inp, root):
             st["injected"].append(r["id"])
             ctx.append(f"Agreed for this kind of task (#{r['id']}): {r['text']}" + (f" Why: {r['why']}" if r["why"] else ""))
             msg.append(f"never-say-it-twice: applied #{r['id']} ({describe_scope(r)})")
-    if ctx:
-        emit("UserPromptSubmit", "[never-say-it-twice]\n" + "\n".join(ctx), " | ".join(msg) or None)
+    if ctx or msg:
+        emit("UserPromptSubmit", "[never-say-it-twice]\n" + "\n".join(ctx) if ctx else None, " | ".join(msg) or None)
+
+
+def hook_stop(inp, root):
+    """End of Claude's turn: wait briefly for a background capture, then show the person what it kept.
+    Claude is told at its next step (prompt or tool call)."""
+    if inp.get("stop_hook_active"):
+        return
+    deadline = time.time() + 25
+    while jobs(root, inp.get("session_id")) and time.time() < deadline:
+        time.sleep(0.5)
+    with pending(root, inp.get("session_id")) as box:
+        msg = [m for n in box["notes"] if not n.get("shown") for m in n["msg"]]
+        for n in box["notes"]:
+            n["shown"] = True
+    if msg:
+        emit("Stop", None, " | ".join(msg))
 
 
 SHELL_READ_GIT = {"status", "log", "diff", "show", "branch", "remote", "add", "commit", "checkout", "restore",
@@ -1110,6 +1372,40 @@ def shell_writes(cmd, root):
     return out
 
 
+def edit_pairs(tool, ti, root, relpath):
+    """(before, after) text of what a file tool is about to change."""
+    if tool == "Edit":
+        return [(ti.get("old_string") or "", ti.get("new_string") or "")]
+    if tool == "MultiEdit":
+        return [(e.get("old_string") or "", e.get("new_string") or "") for e in ti.get("edits") or []]
+    if tool == "Write":
+        return [(read(os.path.join(root, relpath)) or "", ti.get("content") or "")]
+    if tool == "NotebookEdit":
+        return [("", ti.get("new_source") or "")]
+    return []
+
+
+def adds_forbidden_code(rule, tool, ti, relpath, cmd, root):
+    """True when the change adds code the rule forbids (more matches after than before), in its files."""
+    f = rule["forbid"]
+    try:
+        rx = re.compile(f["content_regex"])
+    except (re.error, KeyError):
+        return False
+    globs = forbid_globs(rule)
+    if relpath and tool != "Read":
+        if globs and not path_matches(relpath, globs):
+            return False
+        return any(len(rx.findall(new)) > len(rx.findall(old)) for old, new in edit_pairs(tool, ti, root, relpath))
+    if cmd:  # code written through the shell: cat > views.py <<EOF ... EOF
+        targets = shell_writes(cmd, root)
+        in_scope = [t for t in targets if not globs or path_matches(t, globs)]
+        # printf "\\nprint(...)": decode shell escapes, or "\\n" hides the word boundary before print
+        code = cmd.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\'", "'")
+        return bool(in_scope) and bool(rx.search(code))
+    return False
+
+
 def hook_pre_tool(inp, root):
     tool = inp.get("tool_name", "")
     ti = inp.get("tool_input") or {}
@@ -1123,7 +1419,8 @@ def hook_pre_tool(inp, root):
             "ask the person to say the correction in their own words (e.g. \"rule 1 also applies to bank_app/api.py\"), "
             "or to use /never-say-it-twice:remember <the corrected rule> or /never-say-it-twice:forget <id>.")})
         return
-    ctx, deny, applied = [], None, []
+    ctx, waiting = drain(root, inp.get("session_id"))
+    deny, applied = None, []
     with store_txn(root) as store, session_state(root, inp.get("session_id")) as st:
         for r in active(store):
             f = r.get("forbid")
@@ -1140,6 +1437,8 @@ def hook_pre_tool(inp, root):
                     if f["tool"] == "edit":
                         hit = [t for t in hit if os.path.exists(os.path.join(root, t))]
                     broken = bool(hit)
+                elif f["tool"] == "content":
+                    broken = adds_forbidden_code(r, tool, ti, relpath, cmd, root)
             if broken:
                 r["hits"] += 1
                 if r["enforce"] == "block" or r["breaks"] >= BLOCK_AFTER:
@@ -1172,13 +1471,14 @@ def hook_pre_tool(inp, root):
                            + (f" Why: {r['why']}" if r["why"] else ""))
                 applied.append(f"#{r['id']}")
     if deny:
-        emit("PreToolUse", None, f"never-say-it-twice blocked {tool}: {deny[:200]}",
+        emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx) if ctx else None,
+             " | ".join(waiting + [f"never-say-it-twice blocked {tool}: {deny[:200]}"]),
              {"permissionDecision": "deny", "permissionDecisionReason": deny})
     elif ctx:
         stop = [c for c in ctx if c.startswith("STOP")]
-        emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx),
-             "never-say-it-twice: " + stop[0][:200] if stop else
-             f"never-say-it-twice: applied {', '.join(applied)} for {relpath or 'this command'}")
+        line = ("never-say-it-twice: " + stop[0][:200] if stop else
+                f"never-say-it-twice: applied {', '.join(applied)} for {relpath or 'this command'}" if applied else None)
+        emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx), " | ".join(waiting + ([line] if line else [])) or None)
 
 
 def first_line_error(err):
@@ -1298,6 +1598,7 @@ HOOKS = {
     "pre-tool": hook_pre_tool,
     "post-tool": hook_post_tool,
     "post-tool-failure": hook_post_tool_failure,
+    "stop": hook_stop,
 }
 
 
@@ -1314,6 +1615,9 @@ def main(argv):
             HOOKS[argv[1]](inp, root)
         except Exception as e:  # a memory plugin must never break the session
             log(root, f"{argv[1]} error: {e!r}")
+        return 0
+    if len(argv) == 2 and argv[0] == "capture-job":
+        run_capture_job(argv[1])
         return 0
     root = project_root()
     cmd = argv[0] if argv else "list"

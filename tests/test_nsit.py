@@ -180,6 +180,78 @@ class Jobs(Repo):
         self.assertEqual(self.edit(ci)["hookSpecificOutput"]["permissionDecision"], "deny")  # Edit tool too
         self.assertEqual(self.rule(rid)["breaks"], nsit.BLOCK_AFTER)
 
+    def test_content_rule_counts_added_code_only(self):
+        rid = self.add("Never use print in the backend, use the logger", paths=["backend/**/*.py"],
+                       forbid={"tool": "content", "content_regex": r"\bprint\(", "path_glob": ["backend/**/*.py"]})
+        cfg = os.path.join(self.root, "backend/app/core/config.py")
+        edit = lambda old, new, path=cfg: self.hook("pre-tool", tool_name="Edit", tool_input={
+            "file_path": path, "old_string": old, "new_string": new})
+        self.assertNotIn("STOP", json.dumps(edit("x = 1", "x = 2")))                      # no print added
+        self.assertNotIn("STOP", json.dumps(edit("print(x)", "print(x)  # kept")))        # was already there
+        self.assertNotIn("STOP", json.dumps(edit("x", "print(x)", os.path.join(self.root, "README.md"))))  # other files
+        self.assertIn("STOP", edit("x = 1", "x = 1\nprint(x)")["hookSpecificOutput"]["additionalContext"])
+        # from a trial: printf "\nprint(...)" >> file, where "\n" hid the word boundary
+        out = self.hook("pre-tool", tool_name="Bash", tool_input={
+            "command": "printf \"\\nprint('debug')\\n\" >> backend/app/core/config.py"})
+        self.assertIn("STOP", out["hookSpecificOutput"]["additionalContext"])
+        out = self.hook("pre-tool", tool_name="Write", tool_input={"file_path": cfg, "content": "x = 1\nprint(1)\n"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(self.rule(rid)["breaks"], nsit.BLOCK_AFTER)
+
+    def test_unusable_forbids_are_dropped(self):
+        self.assertIsNone(nsit.clean_forbid({"tool": "content", "content_regex": "("}))   # broken regex
+        self.assertIsNone(nsit.clean_forbid({"tool": "content", "content_regex": ".*"}))  # matches everything
+        self.assertIsNone(nsit.clean_forbid({"tool": "none"}))
+        self.assertTrue(nsit.clean_forbid({"tool": "bash", "command_regex": r"^npm\b"}))
+
+    def test_decision_attributed_to_someone_else(self):
+        with nsit.store_txn(self.root) as store:
+            nsit.apply_actions(self.root, store, [{"op": "add", "text": "Version new endpoints under /api/v2",
+                                                   "by": "Anna from platform"}], "Anna wants v2")
+        self.assertEqual(self.rule(1)["by"], "Anna from platform (via Ana)")
+
+    def test_background_notes_reach_person_at_stop_and_claude_next(self):
+        with nsit.pending(self.root, "t1") as box:
+            box["notes"].append({"ctx": ["Saved rule #9: keep models in models.py"], "msg": ["never-say-it-twice: #9 keep models"]})
+        out = self.hook("stop")
+        self.assertIn("#9 keep models", out["systemMessage"])
+        out = self.hook("user-prompt", prompt="next")
+        self.assertIn("Saved rule #9", out["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("systemMessage", out)  # the person already saw it
+        self.assertEqual(self.hook("user-prompt", prompt="again"), {})
+
+    def test_stale_scripts_targets_and_names_flagged_once(self):
+        with open(os.path.join(self.root, "package.json"), "w") as f:
+            json.dump({"scripts": {"test": "vitest"}}, f)
+        with open(os.path.join(self.root, "Makefile"), "w") as f:
+            f.write("build:\n\techo hi\n")
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- Run `npm run test:unit` before pushing.\n- Use `make deploy`.\n"
+                    "- Call `load_settings()` first.\n- `npm install` then `make build`.\n- See docs/old/guide.md.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        notes = self.hook("session-start", source="startup")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("no `test:unit` script", notes)
+        self.assertIn("no `deploy` target", notes)
+        self.assertIn("`load_settings()` is no longer in the code", notes)
+        self.assertIn("docs/old/guide.md", notes)
+        self.assertNotIn("npm install", notes)
+        self.assertNotIn("make build", notes)
+        again = self.hook("session-start", source="startup")
+        self.assertNotIn("test:unit", json.dumps(again))  # reported once, not every session
+        review = self.hook("user-prompt", prompt="/never-say-it-twice:review")
+        self.assertIn("test:unit", review["hookSpecificOutput"]["additionalContext"])  # review shows all
+
+    def test_moved_path_without_backticks_is_fixed(self):
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- Settings live in backend/app/core/config.py now.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        sh(self.root, "git", "mv", "backend/app/core/config.py", "backend/app/core/settings.py")
+        sh(self.root, "git", "commit", "-qm", "mv")
+        self.hook("session-start", source="startup")
+        self.assertIn("in backend/app/core/settings.py now", self.read("CLAUDE.md"))
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):
