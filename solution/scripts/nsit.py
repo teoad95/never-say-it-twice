@@ -310,9 +310,10 @@ def prune_state(root, days=3):
 
 def glob_re(glob):
     """Glob to regex: ** spans folders, * and ? stay inside one, {a,b} alternates."""
-    g = glob.strip().lstrip("./")
-    if g.startswith("/"):
-        g = g[1:]
+    g = glob.strip()
+    while g.startswith("./"):  # only a "./" prefix: .github/ must stay .github/
+        g = g[2:]
+    g = g.lstrip("/")
     out, i = "", 0
     while i < len(g):
         c = g[i]
@@ -1058,6 +1059,38 @@ def hook_user_prompt(inp, root):
         emit("UserPromptSubmit", "[never-say-it-twice]\n" + "\n".join(ctx), " | ".join(msg) or None)
 
 
+SHELL_READ_GIT = {"status", "log", "diff", "show", "branch", "remote", "add", "commit", "checkout", "restore",
+                  "stash", "fetch", "pull", "push", "switch", "merge", "rebase", "blame", "grep", "ls-files"}
+
+
+def shell_writes(cmd, root):
+    """Repo-relative paths a shell command may change: redirection targets, and paths named by a command
+    that is not read-only (mv, cp, sed -i, tee, rm, a script...). Undoing with git checkout/restore is fine."""
+    out = []
+
+    def add(tok):
+        tok = tok.strip("'\"")
+        if tok and not tok.startswith("-") and not tok.startswith("&") and tok not in ("/dev/null",):
+            out.append(rel(root, tok))
+
+    for m in re.finditer(r"(?<![0-9&])>>?\s*([^\s;&|()<>]+)", cmd):
+        add(m.group(1))
+    for part in re.split(r"&&|\|\||;|\||\n", cmd):
+        tok = re.findall(r"'[^']*'|\"[^\"]*\"|[^\s<>]+", re.sub(r">>?\s*\S+", " ", part))
+        tok = [t for t in tok if t not in ("{", "}", "(", ")")]
+        while tok and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok[0]):  # FOO=bar cmd
+            tok = tok[1:]
+        if not tok or tok[0] in READ_ONLY or tok[0] in ("cd", "printf", "test", "[", "true", "false", "sleep"):
+            continue
+        if tok[0] == "git" and len(tok) > 1 and tok[1] in SHELL_READ_GIT:
+            continue
+        if tok[0] == "sed" and not any(t.startswith("-i") or t == "--in-place" for t in tok):
+            continue
+        for t in tok[1:]:
+            add(t)
+    return out
+
+
 def hook_pre_tool(inp, root):
     tool = inp.get("tool_name", "")
     ti = inp.get("tool_input") or {}
@@ -1082,6 +1115,12 @@ def hook_pre_tool(inp, root):
                 elif f["tool"] in ("edit", "write") and relpath and tool != "Read":
                     is_new = tool == "Write" and not os.path.exists(os.path.join(root, relpath))
                     broken = path_matches(relpath, forbid_globs(r)) and not (f["tool"] == "edit" and is_new)
+                elif f["tool"] in ("edit", "write") and cmd:
+                    # the same change made through the shell (> file, mv, sed -i, tee ...) counts too
+                    hit = [t for t in shell_writes(cmd, root) if path_matches(t, forbid_globs(r))]
+                    if f["tool"] == "edit":
+                        hit = [t for t in hit if os.path.exists(os.path.join(root, t))]
+                    broken = bool(hit)
             if broken:
                 r["hits"] += 1
                 if r["enforce"] == "block" or r["breaks"] >= BLOCK_AFTER:

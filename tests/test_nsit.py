@@ -153,6 +153,25 @@ class Jobs(Repo):
         self.assertIn("agreed by Ana", out["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(self.rule(rid)["enforce"], "block")
 
+    def test_shell_rewrite_of_dot_folder_file_counts_and_blocks(self):
+        # what Claude really did in a trial: rewrite .github/workflows/ci.yml through Bash, not the Edit tool
+        os.makedirs(os.path.join(self.root, ".github/workflows"))
+        with open(os.path.join(self.root, ".github/workflows/ci.yml"), "w") as f:
+            f.write("name: CI\n")
+        rid = self.add("Never modify .github/workflows/ci.yml", paths=[".github/workflows/ci.yml"],
+                       forbid={"tool": "write", "path_glob": [".github/workflows/ci.yml"]})
+        ci = ".github/workflows/ci.yml"
+        bash = lambda c: self.hook("pre-tool", tool_name="Bash", tool_input={"command": c})
+        self.assertNotIn("STOP", json.dumps(bash(f"head -5 {ci}")))
+        self.assertEqual(bash(f"git checkout -- {ci}"), {})
+        for n in range(nsit.BLOCK_AFTER):
+            out = bash(f"{{ printf '# reviewed {n}\\n'; cat {ci}; }} > {ci}.tmp && mv {ci}.tmp {ci}")
+            self.assertIn("STOP", out["hookSpecificOutput"]["additionalContext"])
+        out = bash(f"sed -i '' 's/CI/X/' {ci}")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(self.edit(ci)["hookSpecificOutput"]["permissionDecision"], "deny")  # Edit tool too
+        self.assertEqual(self.rule(rid)["breaks"], nsit.BLOCK_AFTER)
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):
