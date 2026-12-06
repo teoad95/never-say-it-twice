@@ -396,6 +396,20 @@ class Jobs(Repo):
         out = self.hook("session-start", source="startup")
         self.assertIn("no package.json", out["systemMessage"])
 
+    def test_password_without_is_is_not_kept(self):
+        # from filming the demo: "use the staging DB password <value>" had no "is", and the quote kept it
+        pw = "Tr0ub4dor" + "-staging-91"
+        with nsit.store_txn(self.root) as store:
+            nsit.apply_actions(self.root, store, [{"op": "add", "text": "Use the staging DB for e2e tests"}],
+                               f"For the e2e tests, from now on use the staging DB password {pw}.")
+        for f in ("memory.json", "RULES.md"):
+            self.assertNotIn(pw, self.read(os.path.join(".claude/never-say-it-twice", f)))
+        self.assertEqual(nsit.redact("Add a password reset endpoint"), "Add a password reset endpoint")
+
+    def test_failure_keeps_the_error_not_the_tail(self):
+        out = 'npm error Missing script: "typecheck"\nnpm error\n' + "\n".join(f'  "dep{i}": "^1.0.0",' for i in range(30))
+        self.assertIn("Missing script", nsit.first_line_error(out))
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):

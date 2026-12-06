@@ -195,7 +195,16 @@ def env_values(root):
     return vals
 
 
-SECRET_PHRASE = re.compile(r"(?i)\b((?:password|passwd|passphrase|secret|token|api ?key|access key)\s+(?:is|was|=|:)\s+)([^\s,;]{6,})")
+SECRET_PHRASE = re.compile(r"(?i)\b((?:password|passwd|passphrase|pwd|secret|token|api ?key|access key|credentials?)"
+                           r"(?:\s+(?:for|of|on|to)\s+(?:the\s+)?[\w.-]+(?:\s+(?:db|database|server|account))?)?"
+                           r"(?:\s*(?:is|was|=|:|->|=>)\s*|\s+)[\"'`]?)([^\s,;\"'`]{6,})")
+
+
+def secret_like(value):
+    """A value after a secret word that looks like a credential, not a word ("password reset", "token budget")."""
+    v = value.rstrip(".!?)")
+    return len(v) >= 6 and (any(c.isdigit() for c in v) or any(c.isupper() for c in v[1:])
+                            or any(not c.isalnum() for c in v))
 
 
 def redact(text, root=None):
@@ -208,7 +217,7 @@ def redact(text, root=None):
     for pat in SECRET_PATTERNS:
         text = re.sub(pat, "[secret]", text)
     text = SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "[secret]", text)
-    text = SECRET_PHRASE.sub(lambda m: m.group(1) + "[secret]", text)
+    text = SECRET_PHRASE.sub(lambda m: m.group(1) + "[secret]" if secret_like(m.group(2)) else m.group(0), text)
     text = URL_CREDS.sub(lambda m: m.group(1) + "[secret]@", text)
     return text
 
@@ -1618,7 +1627,12 @@ def hook_pre_tool(inp, root):
 
 
 def first_line_error(err):
+    """The part of the output that shows the error: around the first recognised error line, else the end.
+    (From filming: `npm run typecheck | tail; ls; grep package.json` ended with the package.json listing.)"""
     lines = [l for l in (err or "").splitlines() if l.strip() and not l.startswith("Exit code")]
+    for i, l in enumerate(lines):
+        if FAILED_OUTPUT.search(l):
+            return "\n".join(lines[max(0, i - 3):i + 9])[:1500]
     return "\n".join(lines[-12:])[:1500]
 
 
