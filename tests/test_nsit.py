@@ -274,6 +274,15 @@ class Jobs(Repo):
         self.assertIn("say the correction", out["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(self.edit(os.path.join(nsit.STORE_DIR, "memory.json"), tool="Read"), {})
 
+    def test_failure_hidden_by_a_pipe_is_recorded(self):
+        # from a trial: `pytest 2>&1 | tail -30` exits 0 (tail's code) though pytest was not found
+        self.hook("post-tool", tool_name="Bash", tool_input={"command": "pytest 2>&1 | tail -30"},
+                  tool_response={"stdout": "(eval):1: command not found: pytest", "stderr": ""})
+        self.hook("post-tool-failure", tool_name="Bash", tool_input={"command": "ls Makefile tox.ini"},
+                  error="Exit code 1\nls: Makefile: No such file or directory")
+        state = json.loads(self.read(os.path.join(nsit.STORE_DIR, ".state", "session-t1.json")))
+        self.assertEqual([f["cmd"] for f in state["failures"]], ["pytest 2>&1 | tail -30"])
+
     def test_failure_is_stored_redacted(self):
         self.hook("post-tool-failure", tool_name="Bash", tool_input={"command": "TOKEN=ghp_" + "b" * 36 + " ./deploy"},
                   error="Exit code 1\nauth failed")

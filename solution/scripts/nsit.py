@@ -1135,10 +1135,14 @@ def hook_pre_tool(inp, root):
                 r["breaks"] += 1
                 r["history"].append({"at": iso(), "what": f"broken by {tool} {relpath or cmd[:80]}"})
                 left = BLOCK_AFTER - r["breaks"]
-                ctx.append(f"STOP: this action breaks rule #{r['id']}: {r['text']}"
-                           + (f" Why: {r['why']}." if r["why"] else "")
-                           + f" Undo it unless the person explicitly asked for it now. "
-                           + (f"After {left} more break(s) the plugin blocks it." if left > 0 else "Next time the plugin blocks it."))
+                later = (f"After {left} more time(s) the plugin blocks it." if left > 0 else "Next time the plugin blocks it.")
+                if r["source"] == "failure":
+                    ctx.append(f"STOP: this command failed before in this project (#{r['id']}). {r['text']}"
+                               + (f" Why: {r['why']}." if r["why"] else "") + f" Use the way that works. {later}")
+                else:
+                    ctx.append(f"STOP: this action breaks rule #{r['id']}: {r['text']}"
+                               + (f" Why: {r['why']}." if r["why"] else "")
+                               + f" Undo it unless the person explicitly asked for it now. {later}")
                 continue
             in_scope = (relpath and r["paths"] and path_matches(relpath, r["paths"])) or \
                        (cmd and r.get("forbid") is None and r["keywords"] and keyword_matches(cmd, r["keywords"]))
@@ -1163,8 +1167,27 @@ def first_line_error(err):
 def hook_post_tool_failure(inp, root):
     if inp.get("tool_name") != "Bash" or inp.get("is_interrupt"):
         return
+    record_failure(inp, root, inp.get("error") or "", "PostToolUseFailure")
+
+
+# A command can "succeed" and still have failed: `pytest 2>&1 | tail -30` exits with tail's 0.
+FAILED_OUTPUT = re.compile(
+    r"(?im)(command not found|: No such file or directory|^Traceback \(most recent call last\)|"
+    r"^\w*(?:ModuleNotFound|Import|Syntax|Name)Error\b|^npm ERR!|^fatal: |^error(?:\[\w+\])?: |"
+    r"^E\s+\w+Error|=+ .*\b\d+ (?:failed|errors?)\b.* =+$|is not recognized as an internal or external command)")
+
+
+def tool_output(resp):
+    if isinstance(resp, dict):
+        return "\n".join(str(resp.get(k) or "") for k in ("stdout", "stderr", "output"))
+    return str(resp or "")
+
+
+def record_failure(inp, root, error, event):
     cmd = (inp.get("tool_input") or {}).get("command", "")
-    err = redact(first_line_error(inp.get("error") or ""), root)
+    if read_only(cmd):
+        return  # a failed look-around (ls of a missing file) teaches nothing
+    err = redact(first_line_error(error), root)
     with session_state(root, inp.get("session_id")) as st:
         st["failures"] = (st.get("failures") or [])[-9:] + [{"cmd": redact(cmd, root)[:500], "err": err, "t": time.time()}]
     with store_txn(root) as store:
@@ -1172,7 +1195,7 @@ def hook_post_tool_failure(inp, root):
                  and command_matches(cmd, r["forbid"].get("command_regex"))]
     if known:
         r = known[0]
-        emit("PostToolUseFailure", f"[never-say-it-twice] This failed the way the project already learned (#{r['id']}): {r['text']}")
+        emit(event, f"[never-say-it-twice] This failed the way the project already learned (#{r['id']}): {r['text']}")
 
 
 READ_ONLY = {"cat", "ls", "head", "tail", "grep", "rg", "find", "echo", "which", "pwd", "wc", "less", "file",
@@ -1197,6 +1220,10 @@ def hook_post_tool(inp, root):
         return
     cmd = (inp.get("tool_input") or {}).get("command", "")
     if read_only(cmd):
+        return
+    out = tool_output(inp.get("tool_response"))
+    if FAILED_OUTPUT.search(out):
+        record_failure(inp, root, out, "PostToolUse")
         return
     with session_state(root, inp.get("session_id")) as st:
         # each failure gets compared with up to 3 later commands that did something; the model judges
