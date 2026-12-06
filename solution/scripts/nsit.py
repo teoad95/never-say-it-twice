@@ -22,7 +22,11 @@ leaves the machine, and everything is passed through redact() before it is sent 
 """
 import contextlib
 import datetime as dt
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 import json
 import os
 import re
@@ -89,11 +93,30 @@ def project_root(cwd=None):
     return top or os.environ.get("CLAUDE_PROJECT_DIR") or cwd
 
 
+def lock_file(f):
+    """Exclusive lock until f is closed (flock on macOS/Linux, msvcrt on Windows)."""
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return
+    f.write(" ")
+    f.flush()
+    f.seek(0)
+    while True:
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # retries for ~10 s, then raises
+            return
+        except OSError:
+            continue
+
+
 def rel(root, path):
     if not path:
         return ""
     p = os.path.abspath(os.path.join(root, path))
-    r = os.path.relpath(p, root)
+    try:
+        r = os.path.relpath(p, root)
+    except ValueError:  # Windows: another drive
+        return p.replace(os.sep, "/")
     return r.replace(os.sep, "/")
 
 
@@ -141,7 +164,7 @@ def env_values(root):
             subdirs[:] = [x for x in subdirs if x not in ("node_modules", ".git", ".venv", "venv", "dist", "build")]
             if os.path.relpath(d, root).count(os.sep) >= 3:
                 subdirs[:] = []
-            listed += [os.path.relpath(os.path.join(d, f), root) for f in files]
+            listed += [os.path.relpath(os.path.join(d, f), root).replace(os.sep, "/") for f in files]
     else:
         listed = listed.splitlines()
     names = [n for n in listed if CONFIG_FILE.search(n)][:200]
@@ -219,7 +242,7 @@ def store_txn(root, write=True):
         with open(gi, "w") as f:
             f.write(".state/\n")
     with open(store_path(root, ".state", "lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_file(lock)
         path = store_path(root, "memory.json")
         try:
             with open(path, encoding="utf-8") as f:
@@ -1250,7 +1273,7 @@ def pending(root, session_id):
     os.makedirs(store_path(root, ".state"), exist_ok=True)
     path = store_path(root, ".state", f"pending-{sid_of(session_id)}.json")
     with open(store_path(root, ".state", "pending.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_file(lock)
         try:
             with open(path) as f:
                 notes = json.load(f)
@@ -1576,7 +1599,7 @@ def hook_post_tool_failure(inp, root):
 # A command can "succeed" and still have failed: `pytest 2>&1 | tail -30` exits with tail's 0.
 FAILED_OUTPUT = re.compile(
     r"(?im)(command not found|: No such file or directory|^Traceback \(most recent call last\)|"
-    r"^\w*(?:ModuleNotFound|Import|Syntax|Name)Error\b|^npm ERR!|^fatal: |^error(?:\[\w+\])?: |"
+    r"^\w*(?:ModuleNotFound|Import|Syntax|Name)Error\b|^npm ERR!|^npm error\b|^fatal: |^error(?:\[\w+\])?: |"
     r"^E\s+\w+Error|=+ .*\b\d+ (?:failed|errors?)\b.* =+$|is not recognized as an internal or external command|"
     # JS: jest/vitest summaries, mocha, nx, tsc, pnpm, node
     r"^\s*Test (?:Suites|Files):.*\b\d+ failed|^\s*Tests:.*\b\d+ failed|^\s*\d+ failing\b|"

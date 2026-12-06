@@ -99,4 +99,5 @@ python3 tests/capture_eval.py ../some-git-repo    # 22 prompts through the real 
 
 - Rule extraction is a model call. A rule said very indirectly can be missed: use `/never-say-it-twice:remember`.
 - A branch merge is detected locally (`git merge-base`). Run `git fetch` to see merges made on the remote.
-- Blocking only covers actions that can be checked mechanically: file globs and command regexes. Other rules are reminders.
+- Blocking only covers actions that can be checked mechanically: file globs, command regexes and code patterns. Other rules are reminders.
+- Needs Python 3.9+ (`python3`, or `python` when there is no `python3`) and `git`. Tested on macOS. Windows has a locking fallback (`msvcrt`) covered by a simulated test, but no run on a real Windows machine.

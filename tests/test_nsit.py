@@ -359,6 +359,20 @@ class Jobs(Repo):
         self.assertTrue(nsit.FAILED_OUTPUT.search(" >  NX   Running target test for project api failed"))
         self.assertTrue(nsit.FAILED_OUTPUT.search("src/a.ts(3,1): error TS2304: Cannot find name 'x'."))
         self.assertFalse(nsit.FAILED_OUTPUT.search("Test Suites: 5 passed, 5 total\nTests: 14 passed, 14 total"))
+        self.assertTrue(nsit.FAILED_OUTPUT.search('npm error Missing script: "lint"'))  # npm 10+ wording
+
+    def test_windows_locking_fallback(self):
+        calls = []
+        fake = type("M", (), {"LK_LOCK": 1, "locking": staticmethod(lambda fd, mode, n: calls.append(mode))})
+        saved = nsit.fcntl, getattr(nsit, "msvcrt", None)
+        nsit.fcntl, nsit.msvcrt = None, fake
+        try:
+            self.add("Use the logger")
+            with nsit.pending(self.root, "t1") as box:
+                box["notes"].append({"ctx": ["x"], "msg": []})
+        finally:
+            nsit.fcntl, nsit.msvcrt = saved
+        self.assertGreaterEqual(len(calls), 2)
 
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
