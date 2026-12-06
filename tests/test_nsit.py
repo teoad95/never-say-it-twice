@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 
@@ -251,6 +252,72 @@ class Jobs(Repo):
         sh(self.root, "git", "commit", "-qm", "mv")
         self.hook("session-start", source="startup")
         self.assertIn("in backend/app/core/settings.py now", self.read("CLAUDE.md"))
+
+    def test_moved_bare_path_rewritten_once_and_only_whole(self):
+        # review finding: a whole-file replace turned a repeated mention into lib/lib/... and hit longer paths
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- See backend/app/core/config.py and backend/app/core/config.py.\n"
+                    "- Also x/backend/app/core/config.pyc stays.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        os.makedirs(os.path.join(self.root, "lib/backend/app/core"))
+        sh(self.root, "git", "mv", "backend/app/core/config.py", "lib/backend/app/core/config.py")
+        sh(self.root, "git", "commit", "-qm", "mv")
+        self.hook("session-start", source="startup")
+        md = self.read("CLAUDE.md")
+        self.assertEqual(md.count("lib/backend/app/core/config.py"), 2)
+        self.assertNotIn("lib/lib/", md)
+        self.assertIn("x/backend/app/core/config.pyc", md)
+
+    def test_shell_fix_that_removes_forbidden_code_is_not_a_break(self):
+        rid = self.add("Never use print in the backend", paths=["backend/**/*.py"],
+                       forbid={"tool": "content", "content_regex": r"\bprint\(", "path_glob": ["backend/**/*.py"]})
+        out = self.hook("pre-tool", tool_name="Bash", tool_input={
+            "command": "sed -i '' 's/print(/logger.info(/' backend/app/core/config.py"})
+        self.assertNotIn("STOP", json.dumps(out))
+        out = self.hook("pre-tool", tool_name="Bash", tool_input={
+            "command": "sed -i '' 's/logger.info(/print(/' backend/app/core/config.py"})
+        self.assertIn("STOP", json.dumps(out))
+        self.assertEqual(self.rule(rid)["breaks"], 1)
+
+    def test_command_keeps_waiting_notes(self):
+        with nsit.pending(self.root, "t1") as box:
+            box["notes"].append({"ctx": ["Saved rule #9: x"], "msg": ["never-say-it-twice: #9 x"]})
+        out = self.hook("user-prompt", prompt="/never-say-it-twice:memory")
+        self.assertIn("Saved rule #9", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("#9 x", out["systemMessage"])
+
+    def test_dead_job_does_not_hold_stop(self):
+        d = nsit.store_path(self.root, ".state")
+        os.makedirs(d, exist_ok=True)
+        job = os.path.join(d, "job-t1-1.0.json")
+        open(job, "w").write("{}")
+        old = time.time() - 120
+        os.utime(job, (old, old))
+        t = time.time()
+        self.hook("stop")
+        self.assertLess(time.time() - t, 3)
+
+    def test_builtins_and_multi_targets_are_not_stale(self):
+        with open(os.path.join(self.root, "package.json"), "w") as f:
+            json.dump({"scripts": {"dev": "vite"}}, f)
+        with open(os.path.join(self.root, "Makefile"), "w") as f:
+            f.write("build test: deps\n\techo hi\n")
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("- Run `bun test`, `npm run dev`, `make test`.\n- Use `snake_case` names.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        out = json.dumps(self.hook("session-start", source="startup"))
+        for word in ("bun test", "npm run dev", "make test", "snake_case"):
+            self.assertNotIn(word, out)
+
+    def test_line_numbers_count_the_managed_block(self):
+        self.add("Use the logger")  # creates the managed block at the end of CLAUDE.md
+        with open(os.path.join(self.root, "CLAUDE.md"), "a") as f:
+            f.write("\n- Written below the block.\n")
+        lines = dict((l, n) for n, l in nsit.human_lines(self.root))
+        real = self.read("CLAUDE.md").split("\n").index("- Written below the block.") + 1
+        self.assertEqual(lines["- Written below the block."], real)
 
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})

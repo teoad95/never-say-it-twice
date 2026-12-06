@@ -308,8 +308,7 @@ def retire(rule, status, reason):
 
 @contextlib.contextmanager
 def session_state(root, session_id):
-    sid = re.sub(r"[^A-Za-z0-9_-]", "", session_id or "nosession")[:80]
-    path = store_path(root, ".state", f"session-{sid}.json")
+    path = store_path(root, ".state", f"session-{sid_of(session_id)}.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
         with open(path) as f:
@@ -323,12 +322,12 @@ def session_state(root, session_id):
 
 def prune_state(root, days=3):
     d = store_path(root, ".state")
-    cutoff = time.time() - days * 86400
     try:
         for n in os.listdir(d):
             p = os.path.join(d, n)
-            if n.startswith("session-") and os.path.getmtime(p) < cutoff:
-                os.remove(p)
+            age = time.time() - os.path.getmtime(p)
+            if (n.startswith(("session-", "pending-")) and age > days * 86400) or (n.startswith("job-") and age > 300):
+                os.remove(p)  # a job file older than 5 minutes belongs to a capture that died
     except OSError:
         pass
 
@@ -659,9 +658,9 @@ def exists(root, p):
 
 def symbol_exists(root, sym):
     # search the code, not the instructions that mention it
-    code, _, _ = run(["git", "grep", "-q", "-w", "-F", sym, "--", ".", ":!CLAUDE.md", ":!**/CLAUDE.md",
-                      ":!CLAUDE.local.md", ":!.claude"], root)
-    return code == 0
+    code, _, _ = run(["git", "grep", "--untracked", "-q", "-w", "-F", sym, "--", ".", ":!CLAUDE.md",
+                      ":!**/CLAUDE.md", ":!CLAUDE.local.md", ":!.claude"], root)
+    return code != 1  # 1 = searched and not found; any other error (no git) means we can't tell
 
 
 def maintain(root, store, force=False):
@@ -722,7 +721,10 @@ def update_mention(rule, old, new):
 
 
 PKG_BUILTINS = {"install", "i", "ci", "add", "remove", "rm", "uninstall", "init", "create", "exec", "dlx", "x", "publish",
-                "version", "update", "upgrade", "outdated", "audit", "link", "login", "why", "info", "list", "ls", "run"}
+                "version", "update", "upgrade", "outdated", "audit", "link", "login", "why", "info", "list", "ls", "run",
+                "workspace", "workspaces", "pack", "prune", "rebuild", "config", "cache", "help"}
+# built into the tool itself, so no package.json script is needed
+TOOL_BUILTINS = {"bun": {"test", "build", "x", "upgrade", "repl", "pm"}, "yarn": {"dlx", "why"}, "pnpm": {"store", "env"}}
 
 
 def package_scripts(root):
@@ -740,17 +742,28 @@ def package_scripts(root):
 
 
 def make_targets(root):
-    files = [f for f in (git(root, "ls-files") or "").splitlines() if os.path.basename(f) in ("Makefile", "makefile", "GNUmakefile")]
+    files = [f for f in (git(root, "ls-files") or "").splitlines()
+             if os.path.basename(f) in ("Makefile", "makefile", "GNUmakefile") or f.endswith(".mk")]
     if not files:
         return None
     targets = set()
     for f in files:
-        targets |= set(re.findall(r"(?m)^([A-Za-z0-9_.-]+)\s*:(?!=)", read(os.path.join(root, f)) or ""))
+        for m in re.finditer(r"(?m)^([^\s:=#][^:=#]*?)\s*::?(?!=)", read(os.path.join(root, f)) or ""):
+            targets |= set(m.group(1).split())  # "build test: deps" declares both
+    if any(re.search(r"(?m)^\s*-?include\b", read(os.path.join(root, f)) or "") for f in files):
+        targets.add("*")  # includes we may not resolve: don't claim a target is gone
     return targets
+
+
+NOT_SYMBOLS = {"snake_case", "camelCase", "PascalCase", "kebab_case", "SCREAMING_SNAKE_CASE", "lowerCamelCase",
+               "UpperCamelCase", "TypeScript", "JavaScript", "GitHub", "GitLab", "PostgreSQL", "MySQL", "SQLite",
+               "FastAPI", "NextJS", "NodeJS", "OpenAPI", "GraphQL", "PyPI", "macOS", "iOS", "VSCode"}
 
 
 def looks_like_symbol(tok):
     """A code name worth checking: snake_case, CamelCase or call(), not a plain word or an ENV_VAR."""
+    if tok.rstrip("()") in NOT_SYMBOLS:
+        return False
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\(\))?", tok) or len(tok.rstrip("()")) < 4 or tok.isupper():
         return False
     return tok.endswith("()") or "_" in tok.strip("_") or bool(re.search(r"[a-z][A-Z]", tok))
@@ -759,7 +772,9 @@ def looks_like_symbol(tok):
 def gone_reason(root, tok, cache):
     """Why a backticked mention no longer matches the code, or None if it still does."""
     m = re.match(r"^(npm|pnpm|yarn|bun)\s+(?:run\s+)?([\w:.-]+)", tok)
-    if m and m.group(2) not in PKG_BUILTINS:
+    if m and (m.group(2) in PKG_BUILTINS or m.group(2) in TOOL_BUILTINS.get(m.group(1), ())):
+        return None
+    if m:
         if "scripts" not in cache:
             cache["scripts"] = package_scripts(root)
         if cache["scripts"] is not None and m.group(2) not in cache["scripts"]:
@@ -769,7 +784,7 @@ def gone_reason(root, tok, cache):
     if m:
         if "targets" not in cache:
             cache["targets"] = make_targets(root)
-        if cache["targets"] is not None and m.group(1) not in cache["targets"]:
+        if cache["targets"] is not None and "*" not in cache["targets"] and m.group(1) not in cache["targets"]:
             return f"the Makefile has no `{m.group(1)}` target any more"
         return None
     if looks_like_symbol(tok) and not symbol_exists(root, tok.rstrip("()")):
@@ -788,7 +803,8 @@ def check_claude_md(root, store=None, force=False):
     managed = ""
     if BLOCK_START in text and BLOCK_END in text:
         managed = text[text.index(BLOCK_START):text.index(BLOCK_END)]
-    notes, moved, changed, cache, seen = [], None, text, {}, set()
+    notes, moved, cache, seen = [], None, {}, set()
+    lines = text.split("\n")
 
     def flag(key, note):
         seen.add(key)
@@ -796,7 +812,7 @@ def check_claude_md(root, store=None, force=False):
             flagged[key] = today()
             notes.append(note + " The instruction may be stale; check with the person before relying on it.")
 
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(lines, 1):
         if managed and line in managed:
             continue
         ticked = re.findall(r"`([^`\n]+)`", line)
@@ -807,14 +823,17 @@ def check_claude_md(root, store=None, force=False):
             if not looks_like_path(tok) or tok.startswith(("~", "/")):
                 continue
             if exists(root, tok):
-                flagged.pop(tok, None)
                 continue
             if moved is None:
                 moved = renames(root)
             to = resolve_move(tok.rstrip("/"), moved)
             if to and exists(root, to):
-                changed = changed.replace(f"`{tok}`" if is_ticked else tok, f"`{to}`" if is_ticked else to)
-                notes.append(f"CLAUDE.md line {n} pointed at `{tok}`, which moved to `{to}`. I updated the line.")
+                # this line only, and the whole mention only (not inside a longer path)
+                pat = re.escape(f"`{tok}`") if is_ticked else r"(?<![\w/.`-])" + re.escape(tok) + r"(?![\w/`])"
+                new_line = re.sub(pat, (f"`{to}`" if is_ticked else to).replace("\\", "\\\\"), lines[n - 1])
+                if new_line != lines[n - 1]:
+                    lines[n - 1] = new_line
+                    notes.append(f"CLAUDE.md line {n} pointed at `{tok}`, which moved to `{to}`. I updated the line.")
             elif "/" in tok:
                 flag(tok, f"CLAUDE.md line {n} mentions `{tok}`, which no longer exists.")
         for tok in ticked:
@@ -823,10 +842,10 @@ def check_claude_md(root, store=None, force=False):
             why = gone_reason(root, tok.strip(), cache)
             if why:
                 flag(tok, f"CLAUDE.md line {n} says `{tok}`, but {why}.")
-            else:
-                flagged.pop(tok, None)
-    if changed != text:
-        write_if_changed(path, changed)
+    for key in [k for k in flagged if k not in seen]:
+        del flagged[key]  # fixed, or the line is gone: flag it again if it comes back
+    if "\n".join(lines) != text:
+        write_if_changed(path, "\n".join(lines))
     return notes
 
 
@@ -862,12 +881,24 @@ def last_assistant_text(transcript_path):
     return ""
 
 
+def human_lines(root):
+    """(line number in the real file, text) for CLAUDE.md lines people wrote: the managed block is skipped,
+    not cut out, so numbers below it stay right."""
+    text = read(claude_md_path(root)) or ""
+    out, inside = [], False
+    for n, line in enumerate(text.splitlines(), 1):
+        if BLOCK_START in line:
+            inside = True
+        if not inside:
+            out.append((n, line))
+        if BLOCK_END in line:
+            inside = False
+    return out
+
+
 def capture_prompt(root, store, prompt, explicit, previous=""):
     rules = "\n".join(f"#{r['id']}: {r['text']} [scope: {describe_scope(r)}]" for r in active(store)) or "(none)"
-    cmd = read(claude_md_path(root)) or ""
-    if BLOCK_START in cmd and BLOCK_END in cmd:
-        cmd = cmd[:cmd.index(BLOCK_START)] + cmd[cmd.index(BLOCK_END) + len(BLOCK_END):]
-    human = "\n".join(f"L{n}: {l}" for n, l in enumerate(cmd.splitlines(), 1)
+    human = "\n".join(f"L{n}: {l}" for n, l in human_lines(root)
                       if l.strip() and not l.startswith("<!--"))[:4000] or "(none)"
     tree = (git(root, "ls-files") or "").splitlines()
     dirs = sorted({"/".join(p.split("/")[:k]) + "/" for p in tree for k in (1, 2, 3) if p.count("/") >= k})[:150]
@@ -1124,7 +1155,7 @@ def review(root, store):
     notes = maintain(root, store, force=True)
     out = notes[:] or ["Nothing expired, moved or went stale."]
     for r in active(store):
-        if r.get("stale"):
+        if r.get("stale") and not any(f"Rule #{r['id']} " in n for n in notes):
             out.append(f"Rule #{r['id']} may be stale: {r['stale']}. \"{r['text']}\"")
     quiet = [r for r in active(store) if not r.get("hits") and (r["paths"] or r["keywords"] or r.get("forbid"))
              and (now() - dt.datetime.fromisoformat(r["at"].replace("Z", "+00:00"))).days >= 14]
@@ -1137,10 +1168,7 @@ def review(root, store):
 
 def overlaps(root, store):
     """Ask the model for duplicates and contradictions across CLAUDE.md lines people wrote and kept rules."""
-    text = read(claude_md_path(root)) or ""
-    if BLOCK_START in text and BLOCK_END in text:
-        text = text[:text.index(BLOCK_START)] + text[text.index(BLOCK_END) + len(BLOCK_END):]
-    lines = [(n, l) for n, l in enumerate(text.splitlines(), 1) if l.strip() and not l.lstrip().startswith(("#", "<!--"))]
+    lines = [(n, l) for n, l in human_lines(root) if l.strip() and not l.lstrip().startswith(("#", "<!--"))]
     rules = active(store)
     if len(lines) + len(rules) < 2:
         return []
@@ -1217,23 +1245,32 @@ def pending(root, session_id):
                 notes = json.load(f)
         except (OSError, ValueError):
             notes = []
+        before = json.dumps(notes, sort_keys=True)
         box = {"notes": notes}
         yield box
-        with open(path, "w") as f:
-            json.dump(box["notes"], f)
+        if box["notes"]:
+            if json.dumps(box["notes"], sort_keys=True) != before or not os.path.exists(path):
+                with open(path, "w") as f:
+                    json.dump(box["notes"], f)
+        elif os.path.exists(path):
+            os.remove(path)
 
 
 def drain(root, session_id):
     """Take the waiting notes: context for Claude, plus lines the person has not seen yet."""
+    if not os.path.exists(store_path(root, ".state", f"pending-{sid_of(session_id)}.json")):
+        return [], []  # the usual case: no lock, no write
     with pending(root, session_id) as box:
         notes, box["notes"] = box["notes"], []
     return [c for n in notes for c in n["ctx"]], [m for n in notes if not n.get("shown") for m in n["msg"]]
 
 
-def jobs(root, session_id):
+def fresh_jobs(root, session_id):
+    """Background captures of this session still running; a job file older than a minute is a dead job."""
     d = store_path(root, ".state")
     try:
-        return [n for n in os.listdir(d) if n.startswith(f"job-{sid_of(session_id)}-")]
+        return [n for n in os.listdir(d) if n.startswith(f"job-{sid_of(session_id)}-")
+                and time.time() - os.path.getmtime(os.path.join(d, n)) < 60]
     except OSError:
         return []
 
@@ -1283,9 +1320,13 @@ def start_capture_job(root, inp, prompt, previous):
     with open(path, "w") as f:
         json.dump({"root": root, "session_id": inp.get("session_id"), "prompt": redact(prompt, root),
                    "previous": redact(previous, root)}, f)
-    subprocess.Popen([sys.executable, os.path.abspath(__file__), "capture-job", path], cwd=root,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "capture-job", path], cwd=root,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        os.remove(path)  # a job file with no process behind it would make the Stop hook wait
+        log(root, f"could not start capture job: {e!r}")
 
 
 def hook_user_prompt(inp, root):
@@ -1297,12 +1338,14 @@ def hook_user_prompt(inp, root):
         msg += [f"never-say-it-twice: {c}" for c in changes]
         reply = command_reply(root, store, prompt)
         if reply is not None:
-            emit("UserPromptSubmit", "[never-say-it-twice] Result of the command, show it to the person as is:\n" + reply)
+            emit("UserPromptSubmit", "\n".join(["[never-say-it-twice]"] + ctx + [
+                "Result of the command, show it to the person as is:", reply]), " | ".join(msg) or None)
             return
     explicit = bool(re.match(r"^\s*/(?:never-say-it-twice:)?remember\b", prompt))
     is_command = prompt.lstrip().startswith("/") and not explicit
     just_saved = set()
-    if not is_command and (explicit or TRIGGER.search(prompt) or len(prompt.split()) >= 2):
+    question = prompt.rstrip().endswith("?")
+    if not is_command and (explicit or TRIGGER.search(prompt) or (len(prompt.split()) >= 2 and not question)):
         previous = last_assistant_text(inp.get("transcript_path"))
         if explicit or TRIGGER.search(prompt):
             # sounds like a rule: decide now, so the person sees what was kept right away
@@ -1329,9 +1372,10 @@ def hook_stop(inp, root):
     Claude is told at its next step (prompt or tool call)."""
     if inp.get("stop_hook_active"):
         return
-    deadline = time.time() + 25
-    while jobs(root, inp.get("session_id")) and time.time() < deadline:
-        time.sleep(0.5)
+    # short wait for a capture that is almost done; anything slower is shown at the next prompt
+    deadline = time.time() + 8
+    while fresh_jobs(root, inp.get("session_id")) and time.time() < deadline:
+        time.sleep(0.3)
     with pending(root, inp.get("session_id")) as box:
         msg = [m for n in box["notes"] if not n.get("shown") for m in n["msg"]]
         for n in box["notes"]:
@@ -1399,10 +1443,17 @@ def adds_forbidden_code(rule, tool, ti, relpath, cmd, root):
         return any(len(rx.findall(new)) > len(rx.findall(old)) for old, new in edit_pairs(tool, ti, root, relpath))
     if cmd:  # code written through the shell: cat > views.py <<EOF ... EOF
         targets = shell_writes(cmd, root)
-        in_scope = [t for t in targets if not globs or path_matches(t, globs)]
+        in_scope = [t for t in targets if path_matches(t, globs)] if globs else \
+            [t for t in targets if not t.lower().endswith((".md", ".txt", ".rst", ".log"))]
+        if not in_scope:
+            return False
         # printf "\\nprint(...)": decode shell escapes, or "\\n" hides the word boundary before print
         code = cmd.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\'", "'")
-        return bool(in_scope) and bool(rx.search(code))
+        subs = re.findall(r"(?:^|[\s;'\"])s([/|#,:])((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1", code)
+        if subs and re.match(r"^\s*(sed|perl|gsed)\b", code.split("|")[0].split("&&")[-1].strip() or code):
+            # s/old/new/: only what goes in counts; s/print(/logger.info(/ removes the forbidden code
+            return any(len(rx.findall(new)) > len(rx.findall(old)) for _, old, new in subs)
+        return bool(rx.search(code))
     return False
 
 
@@ -1474,11 +1525,12 @@ def hook_pre_tool(inp, root):
         emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx) if ctx else None,
              " | ".join(waiting + [f"never-say-it-twice blocked {tool}: {deny[:200]}"]),
              {"permissionDecision": "deny", "permissionDecisionReason": deny})
-    elif ctx:
+    elif ctx or waiting:
         stop = [c for c in ctx if c.startswith("STOP")]
         line = ("never-say-it-twice: " + stop[0][:200] if stop else
                 f"never-say-it-twice: applied {', '.join(applied)} for {relpath or 'this command'}" if applied else None)
-        emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx), " | ".join(waiting + ([line] if line else [])) or None)
+        emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx) if ctx else None,
+             " | ".join(waiting + ([line] if line else [])) or None)
 
 
 def first_line_error(err):
