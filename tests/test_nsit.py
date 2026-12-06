@@ -410,6 +410,12 @@ class Jobs(Repo):
         out = 'npm error Missing script: "typecheck"\nnpm error\n' + "\n".join(f'  "dep{i}": "^1.0.0",' for i in range(30))
         self.assertIn("Missing script", nsit.first_line_error(out))
 
+    def test_command_named_as_what_not_to_run_is_not_stale(self):
+        # from filming: a learned rule "use tsc, not `npm run typecheck`" was flagged because that script is missing
+        self.assertEqual(nsit.missing_commands(self.root, "Use `npx tsc`, not `npm run typecheck`."), [])
+        self.assertEqual(nsit.missing_commands(self.root, "Never run `make deploy` by hand."), [])
+        self.assertTrue(nsit.missing_commands(self.root, "Run `make migrate` before the tests."))
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):

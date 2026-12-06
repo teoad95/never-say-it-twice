@@ -828,11 +828,22 @@ def gone_reason(root, tok, cache):
     return None
 
 
+NEGATED = re.compile(r"(?i)\b(not|never|instead of|rather than|don'?t|do not|avoid|no longer|stop|without)\b[^.;:]{0,25}$")
+
+
+def negated(text, tok):
+    """`tok` is named as what NOT to run ("use X, not `npm run typecheck`"): it is meant to be missing."""
+    i = text.find(f"`{tok}`")
+    return i >= 0 and bool(NEGATED.search(text[:i]))
+
+
 def missing_commands(root, text, cache=None):
     """(command, why) for `npm run x` / `make x` in a rule's text that the repo cannot run."""
     cache = {} if cache is None else cache
     out = []
     for tok in re.findall(r"`([^`\n]+)`", text):
+        if negated(text, tok):
+            continue
         if re.match(r"^(npm|pnpm|yarn|bun|make)\s", tok.strip()):
             why = gone_reason(root, tok.strip(), cache)
             if why:
@@ -890,7 +901,7 @@ def check_claude_md(root, store=None, force=False):
             elif "/" in tok:
                 flag(tok, f"CLAUDE.md line {n} mentions `{tok}`, which no longer exists.")
         for tok in ticked:
-            if looks_like_path(tok) and " " not in tok:
+            if (looks_like_path(tok) and " " not in tok) or negated(line, tok):
                 continue
             why = gone_reason(root, tok.strip(), cache)
             if why:
