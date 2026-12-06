@@ -741,11 +741,15 @@ def capture_prompt(root, store, prompt, explicit):
     dirs = sorted({"/".join(p.split("/")[:k]) + "/" for p in tree for k in (1, 2, 3) if p.count("/") >= k})[:150]
     # real file names the message may be about, so globs match what is actually there
     # ("docker compose files" here are compose.yml, not docker-compose.yml)
-    stems = {w[:6] for w in re.findall(r"[a-z]{4,}", prompt.lower())} - {"never", "alway", "until", "becaus", "don't",
-                                                                         "there", "their", "about", "which", "should"}
-    files = [f for f in tree if "/" not in f] + \
-            [f for f in tree if "/" in f and any(st in f.lower() for st in stems)]
-    files = files[:80]
+    if len(tree) <= 300:
+        files = tree  # small repo: show every file
+    else:
+        stems = {w[:6] for w in re.findall(r"[a-z]{3,}", prompt.lower())} - {
+            "never", "alway", "until", "becaus", "don", "the", "and", "for", "not", "use", "with", "there",
+            "their", "about", "which", "should", "from", "this", "that", "all", "any", "you", "are", "must"}
+        files = [f for f in tree if "/" not in f] + \
+                [f for f in tree if "/" in f and any(st in f.lower() for st in stems)]
+        files = files[:150]
     branches = (git(root, "branch", "-a", "--format=%(refname:short)") or "")[:600]
     mode = ("The person explicitly asked to remember it, so save it." if explicit else
             'One-off task requests ("fix this bug", "add a button"), questions and chit-chat are NOT rules: return no actions.')
@@ -792,6 +796,10 @@ Guidance:
 - "violated" when the person complains that the assistant broke a kept rule (e.g. "I told you not to touch the migrations").
 - forbid only when the rule forbids a concrete, checkable action: "edit" = changing existing files matching path_glob, "write" = creating or changing them, "bash" = running a command matching command_regex. Otherwise tool "none".
 - Paths must match files that really exist (see the lists above); do not guess file names.
+- Cover EVERY file or folder the person named or clearly meant ("views and the API" = both the views
+  module and the api module). When in doubt between one file and its folder, list each file.
+- When the person corrects the scope or wording of a kept rule ("rule 1 also applies to api.py"), use
+  "replace" with the full corrected rule.
 - Keep paths precise and only as wide as the person meant. Never put secret values (keys, tokens, passwords) in any field.
 - No rule in the message: {{"actions": []}}"""
 
@@ -840,6 +848,11 @@ def apply_actions(root, store, actions, prompt):
                 if tracked and not any(path_matches(f, [g]) for f in tracked):
                     notes.append(f"Note: the scope `{g}` of rule #{rule['id']} matches no file in the repo yet. "
                                  "If that looks wrong, ask the person which files they meant.")
+            if not saved:
+                notes.append("(Rules are rebuilt from the plugin's store: never edit RULES.md, memory.json or "
+                             ".claude/rules/never-say-it-twice/ by hand. If a saved rule's wording or scope is "
+                             "wrong, tell the person they can just say the correction, e.g. \"rule 1 also applies "
+                             "to X\", and it will be replaced.)")
             notes.append(f"Saved rule #{rule['id']} ({describe_scope(rule)}): \"{rule['text']}\""
                          + (f" Why: {rule['why']}" if rule["why"] else "")
                          + (f" Ends when: {rule['until'].get('text') or rule['until'].get('value')}." if rule.get("until") else ""))
