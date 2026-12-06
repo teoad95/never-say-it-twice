@@ -121,8 +121,17 @@ def env_values(root):
     if root in _secret_cache:
         return _secret_cache[root]
     vals = set()
-    names = [n for n in (git(root, "ls-files", "--cached", "--others", "--exclude-standard") or "").splitlines()
-             if CONFIG_FILE.search(n)][:200]
+    listed = git(root, "ls-files", "--cached", "--others", "--exclude-standard")
+    if listed is None:  # not a git repo: look around the folder instead
+        listed = []
+        for d, subdirs, files in os.walk(root):
+            subdirs[:] = [x for x in subdirs if x not in ("node_modules", ".git", ".venv", "venv", "dist", "build")]
+            if os.path.relpath(d, root).count(os.sep) >= 3:
+                subdirs[:] = []
+            listed += [os.path.relpath(os.path.join(d, f), root) for f in files]
+    else:
+        listed = listed.splitlines()
+    names = [n for n in listed if CONFIG_FILE.search(n)][:200]
     try:
         names += [n for n in os.listdir(root) if n.startswith(".env") and n not in names]  # usually git-ignored
     except OSError:
