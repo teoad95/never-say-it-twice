@@ -53,7 +53,7 @@ Everything stays inside your project, so you can read it, diff it and commit it.
 | `.claude/rules/never-say-it-twice/*.md` | One file per folder scope, with `paths:` frontmatter. |
 | `.claude/never-say-it-twice/.state/` | Session scratch: which rules were shown, recent failures and a debug log. A `.gitignore` there keeps it out of git. |
 
-**Secrets are never kept.** Everything passes through a redactor before it's written or sent to the model. The redactor strips known key formats (Anthropic and OpenAI keys, GitHub and npm tokens, AWS keys, Slack tokens, private keys, JWTs, bearer tokens), `NAME=value` pairs whose name says secret, token, password or key, passwords in URLs, and any value found in the project's `.env*` files.
+**Secrets are never kept.** Everything passes through a redactor before it's written or sent to the model. The redactor strips known key formats (Anthropic and OpenAI keys, GitHub and npm tokens, AWS keys, Slack tokens, private keys, JWTs, bearer tokens), `NAME=value` pairs whose name says secret, token, password or key, phrases like "the password is …", passwords in URLs, every value in the project's `.env*` files, and every value given to a password, secret, token or key name in its config files (`docker-compose.yml`, `*.yaml`, `*.ini`, `*.toml`…), wherever it appears afterwards, e.g. in a `sqlcmd -P …` command.
 
 ## Network calls
 

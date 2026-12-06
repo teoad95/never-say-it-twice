@@ -109,25 +109,48 @@ SECRET_ASSIGN = re.compile(
 URL_CREDS = re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 
 
+SECRET_KEY_NAME = re.compile(r"(?i)(secret|token|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credential)")
+CONFIG_FILE = re.compile(r"(?i)(^|/)(\.env[^/]*|[^/]*\.(ya?ml|ini|toml|cfg|conf|properties)|[^/]*settings[^/]*\.json|appsettings[^/]*\.json)$")
+_secret_cache = {}
+
+
 def env_values(root):
-    """Values from the project's .env files, so they can be scrubbed wherever they show up."""
+    """Secret values the project itself holds: everything in .env files, plus values given to
+    password / secret / token / key names in its config files (docker-compose.yml, *.ini, ...).
+    They get scrubbed wherever they show up, even in plain words ("the sa password is ...")."""
+    if root in _secret_cache:
+        return _secret_cache[root]
     vals = set()
+    names = [n for n in (git(root, "ls-files", "--cached", "--others", "--exclude-standard") or "").splitlines()
+             if CONFIG_FILE.search(n)][:200]
     try:
-        names = [n for n in os.listdir(root) if n.startswith(".env")]
+        names += [n for n in os.listdir(root) if n.startswith(".env") and n not in names]  # usually git-ignored
     except OSError:
-        return vals
+        pass
     for name in names:
+        path = os.path.join(root, name)
         try:
-            with open(os.path.join(root, name), encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    m = re.match(r"\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.*)$", line)
-                    if m:
-                        v = m.group(1).strip().strip("\"'")
-                        if len(v) >= 6 and not v.lower() in ("changethis", "localhost", "true", "false"):
-                            vals.add(v)
+            if os.path.getsize(path) > 200_000:
+                continue
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                lines = f.read().splitlines()
         except OSError:
-            pass
+            continue
+        is_env = os.path.basename(name).startswith(".env")
+        for line in lines:
+            m = re.match(r"\s*(?:export\s+)?-?\s*[\"']?([A-Za-z_][A-Za-z0-9_.-]*)[\"']?\s*[:=]\s*(.*)$", line)
+            if not m or not (is_env or SECRET_KEY_NAME.search(m.group(1))):
+                continue
+            v = re.sub(r"^&\S+\s+", "", m.group(2).strip())  # YAML anchor: &name "value"
+            v = v.split(" #")[0].strip().strip("\"'")
+            if len(v) >= 6 and not v.startswith(("$", "*", "{", "[")) and \
+                    v.lower() not in ("changethis", "change-me", "localhost", "true", "false", "required"):
+                vals.add(v)
+    _secret_cache[root] = vals
     return vals
+
+
+SECRET_PHRASE = re.compile(r"(?i)\b((?:password|passwd|passphrase|secret|token|api ?key|access key)\s+(?:is|was|=|:)\s+)([^\s,;]{6,})")
 
 
 def redact(text, root=None):
@@ -140,6 +163,7 @@ def redact(text, root=None):
     for pat in SECRET_PATTERNS:
         text = re.sub(pat, "[secret]", text)
     text = SECRET_ASSIGN.sub(lambda m: m.group(1) + m.group(2) + "[secret]", text)
+    text = SECRET_PHRASE.sub(lambda m: m.group(1) + "[secret]", text)
     text = URL_CREDS.sub(lambda m: m.group(1) + "[secret]@", text)
     return text
 

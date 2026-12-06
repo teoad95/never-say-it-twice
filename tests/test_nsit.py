@@ -89,6 +89,14 @@ class Secrets(unittest.TestCase):
             self.assertNotIn(s.split("://")[-1].split("@")[0][-8:], nsit.redact(f"use {s} now"))
         self.assertEqual(nsit.redact("API_TOKEN=abc123xyz"), "API_TOKEN=[secret]")
 
+    def test_redacts_config_file_secrets_in_plain_words(self):
+        root = tempfile.mkdtemp()
+        with open(os.path.join(root, "docker-compose.yml"), "w") as f:
+            f.write('x-sa-password: &sa-password "Str0ng!Pass"\nservices:\n  db:\n    image: x\n')
+        self.assertEqual(nsit.redact("run sqlcmd -P Str0ng!Pass", root), "run sqlcmd -P [secret]")
+        self.assertEqual(nsit.redact("the db password is hunter22"), "the db password is [secret]")
+        shutil.rmtree(root)
+
     def test_redacts_env_file_values(self):
         root = tempfile.mkdtemp()
         with open(os.path.join(root, ".env"), "w") as f:
