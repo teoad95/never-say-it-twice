@@ -969,10 +969,13 @@ def listing(store, include_ended=False):
         if r.get("stale"):
             s += f" | STALE: {r['stale']}"
         lines.append(s)
+    ended = [r for r in store["rules"] if r["status"] != ACTIVE]
     if include_ended:
-        for r in store["rules"]:
-            if r["status"] != ACTIVE:
-                lines.append(f"({r['status']}) #{r['id']} {r['text']}: {r.get('ended_why', '')}")
+        for r in ended:
+            lines.append(f"({r['status']}) #{r['id']} {r['text']}: {r.get('ended_why', '')}")
+    elif ended:
+        lines.append("Ended: " + ", ".join(f"#{r['id']} ({r['status']})" for r in ended)
+                     + ". Add `all` to see them and why: /never-say-it-twice:memory all")
     return "\n".join(lines)
 
 
