@@ -372,8 +372,9 @@ def command_matches(cmd, regex):
 
 
 def keyword_matches(text, keywords):
-    t = " " + norm(text) + " "
-    return any(" " + norm(k) + " " in t for k in keywords or [] if norm(k))
+    """Whole words, any ending: "test" matches "tests" and "testing", not "latest"."""
+    t = norm(text)
+    return any(re.search(r"\b" + re.escape(norm(k)) + r"\w*\b", t) for k in keywords or [] if norm(k))
 
 
 # ---------------------------------------------------------------- model calls
@@ -1049,12 +1050,14 @@ def hook_user_prompt(inp, root):
             ctx += notes
             if saved:
                 msg.append("never-say-it-twice: " + "; ".join(saved))
-    with store_txn(root) as store:
+    with store_txn(root) as store, session_state(root, inp.get("session_id")) as st:
         hits = [r for r in active(store) if r["keywords"] and r["id"] not in just_saved
-                and keyword_matches(prompt, r["keywords"])]
+                and r["id"] not in st["injected"] and keyword_matches(prompt, r["keywords"])]
         for r in hits:
             r["hits"] += 1
+            st["injected"].append(r["id"])
             ctx.append(f"Agreed for this kind of task (#{r['id']}): {r['text']}" + (f" Why: {r['why']}" if r["why"] else ""))
+            msg.append(f"never-say-it-twice: applied #{r['id']} ({describe_scope(r)})")
     if ctx:
         emit("UserPromptSubmit", "[never-say-it-twice]\n" + "\n".join(ctx), " | ".join(msg) or None)
 
@@ -1104,7 +1107,7 @@ def hook_pre_tool(inp, root):
             "ask the person to say the correction in their own words (e.g. \"rule 1 also applies to bank_app/api.py\"), "
             "or to use /never-say-it-twice:remember <the corrected rule> or /never-say-it-twice:forget <id>.")})
         return
-    ctx, deny = [], None
+    ctx, deny, applied = [], None, []
     with store_txn(root) as store, session_state(root, inp.get("session_id")) as st:
         for r in active(store):
             f = r.get("forbid")
@@ -1151,12 +1154,15 @@ def hook_pre_tool(inp, root):
                 r["hits"] += 1
                 ctx.append(f"Agreed for {describe_scope(r)} (#{r['id']}): {r['text']}"
                            + (f" Why: {r['why']}" if r["why"] else ""))
+                applied.append(f"#{r['id']}")
     if deny:
         emit("PreToolUse", None, f"never-say-it-twice blocked {tool}: {deny[:200]}",
              {"permissionDecision": "deny", "permissionDecisionReason": deny})
     elif ctx:
+        stop = [c for c in ctx if c.startswith("STOP")]
         emit("PreToolUse", "[never-say-it-twice]\n" + "\n".join(ctx),
-             "never-say-it-twice: " + ctx[0][:200] if ctx[0].startswith("STOP") else None)
+             "never-say-it-twice: " + stop[0][:200] if stop else
+             f"never-say-it-twice: applied {', '.join(applied)} for {relpath or 'this command'}")
 
 
 def first_line_error(err):

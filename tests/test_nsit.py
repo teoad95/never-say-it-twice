@@ -140,6 +140,14 @@ class Jobs(Repo):
         out = self.hook("user-prompt", prompt="let's deploy to staging")
         self.assertIn("smoke tests", out["hookSpecificOutput"]["additionalContext"])
 
+    def test_task_rule_matches_word_forms_and_says_so(self):
+        # from a trial: a lesson about "test" did not come back for "run the tests"
+        rid = self.add("Run tests with .venv/bin/python -m pytest", keywords=["test"])
+        out = self.hook("user-prompt", prompt="run the tests")
+        self.assertIn(".venv/bin/python", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn(f"applied #{rid}", out["systemMessage"])
+        self.assertEqual(self.hook("user-prompt", prompt="run the tests again"), {})  # once per session
+
     def test_reminds_then_blocks(self):
         rid = self.add("Never edit existing migrations", paths=["backend/app/alembic/versions/*.py"],
                        forbid={"tool": "edit", "path_glob": "backend/app/alembic/versions/*.py"})
