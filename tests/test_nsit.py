@@ -239,7 +239,10 @@ class Jobs(Repo):
         self.assertNotIn("npm install", notes)
         self.assertNotIn("make build", notes)
         again = self.hook("session-start", source="startup")
-        self.assertNotIn("test:unit", json.dumps(again))  # reported once, not every session
+        # the person is told once; Claude, which remembers nothing, again in every new session
+        self.assertNotIn("test:unit", again["systemMessage"])
+        self.assertIn("test:unit", again["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("test:unit", json.dumps(self.hook("user-prompt", prompt="hello there")))
         review = self.hook("user-prompt", prompt="/never-say-it-twice:review")
         self.assertIn("test:unit", review["hookSpecificOutput"]["additionalContext"])  # review shows all
 
@@ -318,6 +321,44 @@ class Jobs(Repo):
         lines = dict((l, n) for n, l in nsit.human_lines(self.root))
         real = self.read("CLAUDE.md").split("\n").index("- Written below the block.") + 1
         self.assertEqual(lines["- Written below the block."], real)
+
+    def test_missing_folder_without_backticks_flagged(self):
+        # from the rehearsal: "Services live in src/app/services/" when there is no such folder
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("- Services live in src/app/services/ and settings in backend/app/core/.\n")
+        sh(self.root, "git", "add", "-A")
+        sh(self.root, "git", "commit", "-qm", "notes")
+        out = json.dumps(self.hook("session-start", source="startup"))
+        self.assertIn("src/app/services/", out)
+        self.assertNotIn("backend/app/core/", out)
+
+    def test_rule_written_into_a_line_is_not_flagged_as_stale(self):
+        # from the rehearsal: a rule about a file "coming next sprint" was flagged by its own plugin
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("# Notes\n- Use console.log for debugging.\n")
+        with nsit.store_txn(self.root) as store:
+            nsit.apply_actions(self.root, store, [{"op": "add", "claude_md_line": 2,
+                                                   "text": "Use the logger from src/app/logger.ts, not console.log"}], "x")
+        self.assertIn("src/app/logger.ts", self.read("CLAUDE.md"))
+        self.assertNotIn("logger.ts", json.dumps(self.hook("session-start", source="startup")))
+
+    def test_commands_that_only_read_a_protected_file_are_fine(self):
+        # from the rehearsal: `prisma generate --schema <file>` was counted as changing the file
+        rid = self.add("Do not touch the config", paths=["backend/app/core/config.py"],
+                       forbid={"tool": "write", "path_glob": ["backend/app/core/config.py"]})
+        for cmd in ("npx prisma generate --schema backend/app/core/config.py", "python3 -m py_compile backend/app/core/config.py",
+                    "cp backend/app/core/config.py /tmp/x.py"):
+            self.assertNotIn("STOP", json.dumps(self.hook("pre-tool", tool_name="Bash", tool_input={"command": cmd})), cmd)
+        self.assertIn("STOP", json.dumps(self.hook("pre-tool", tool_name="Bash", tool_input={
+            "command": "cp /tmp/x.py backend/app/core/config.py"})))
+        self.assertEqual(self.rule(rid)["breaks"], 1)
+
+    def test_js_test_failures_behind_a_pipe_are_seen(self):
+        # from the rehearsal: `npm test 2>&1 | tail -50` exits 0 even when a Jest suite fails
+        self.assertTrue(nsit.FAILED_OUTPUT.search("Test Suites: 1 failed, 4 passed, 5 total"))
+        self.assertTrue(nsit.FAILED_OUTPUT.search(" >  NX   Running target test for project api failed"))
+        self.assertTrue(nsit.FAILED_OUTPUT.search("src/a.ts(3,1): error TS2304: Cannot find name 'x'."))
+        self.assertFalse(nsit.FAILED_OUTPUT.search("Test Suites: 5 passed, 5 total\nTests: 14 passed, 14 total"))
 
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})

@@ -808,17 +808,22 @@ def check_claude_md(root, store=None, force=False):
 
     def flag(key, note):
         seen.add(key)
+        note += " The instruction may be stale; check with the person before relying on it."
         if force or key not in flagged:
-            flagged[key] = today()
-            notes.append(note + " The instruction may be stale; check with the person before relying on it.")
+            notes.append(note)
+        flagged[key] = note  # kept so every new session can tell Claude, which remembers nothing
 
+    own = {f"(#{r['id']})" for r in store.get("rules", [])} if store is not None else set()
     for n, line in enumerate(lines, 1):
         if managed and line in managed:
             continue
+        if any(line.rstrip().endswith(tag) for tag in own):
+            continue  # a rule the plugin wrote into a line; its anchors are checked with the rule
         ticked = re.findall(r"`([^`\n]+)`", line)
         bare = re.sub(r"`[^`\n]*`|https?://\S+", " ", line)
         paths = [(t, True) for t in ticked] + \
-                [(t, False) for t in re.findall(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,6})(?![\w/])", bare)]
+                [(t, False) for t in re.findall(r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,6})(?![\w/])", bare)] + \
+                [(t, False) for t in re.findall(r"(?<![\w/.-])((?:[\w.-]+/){2,})(?![\w])", bare)]  # src/app/services/
         for tok, is_ticked in paths:
             if not looks_like_path(tok) or tok.startswith(("~", "/")):
                 continue
@@ -947,7 +952,7 @@ Return ONLY a JSON object:
 {{"actions": [{{
   "op": "add" | "replace" | "retire" | "violated",
   "id": <id of the existing rule, for replace / retire / violated>,
-  "claude_md_line": <line number of a people-written CLAUDE.md line this new rule updates or contradicts, else null>,
+  "claude_md_line": <line number of a people-written CLAUDE.md line this new rule makes WRONG, else null>,
   "text": "<the rule as one short imperative sentence, in English>",
   "why": "<the reason they gave, short; empty if none>",
   "paths": ["<repo-relative globs where the rule applies, e.g. frontend/** or backend/app/alembic/versions/*.py; [] if everywhere>"],
@@ -960,7 +965,9 @@ Return ONLY a JSON object:
 
 Guidance:
 - "replace" when the message changes or contradicts a kept rule on the same subject: give the full new rule. Never add a second rule that contradicts one already kept.
-- If it updates or contradicts a CLAUDE.md line, set claude_md_line so that line gets replaced instead of contradicted.
+- Set claude_md_line only when the new rule makes that CLAUDE.md line wrong (it says the opposite, or an old value
+  the person just changed), because that line gets deleted and replaced. A line the rule builds on, mentions or
+  agrees with is not wrong: leave it (null), or its information is lost.
 - "retire" when the message says a kept rule's condition is met or it no longer applies (e.g. "the redesign is merged").
 - "violated" when the person complains that the assistant broke a kept rule (e.g. "I told you not to touch the migrations").
 - forbid only when the rule forbids a concrete, checkable action: "edit" = changing existing files matching path_glob, "write" = creating or changing them, "bash" = running a command matching command_regex, "content" = adding code matching content_regex to files matching path_glob (e.g. "never use print, use the logger" -> content_regex "\\bprint\\(", path_glob ["**/*.py"]; "views must not use db.session" -> "\\bdb\\.session\\b" in the views files). Otherwise tool "none". Regexes must be precise: they must not match code that follows the rule.
@@ -1168,8 +1175,10 @@ def review(root, store):
 
 def overlaps(root, store):
     """Ask the model for duplicates and contradictions across CLAUDE.md lines people wrote and kept rules."""
-    lines = [(n, l) for n, l in human_lines(root) if l.strip() and not l.lstrip().startswith(("#", "<!--"))]
     rules = active(store)
+    own = tuple(f"(#{r['id']})" for r in store["rules"])  # rules the plugin wrote into a line: not a duplicate
+    lines = [(n, l) for n, l in human_lines(root)
+             if l.strip() and not l.lstrip().startswith(("#", "<!--")) and not l.rstrip().endswith(own)]
     if len(lines) + len(rules) < 2:
         return []
     res = ask_model(f"""Below are the instructions an AI coding assistant follows in a project: lines of CLAUDE.md written
@@ -1218,13 +1227,15 @@ def hook_session_start(inp, root):
         render(root, store)
         rules = active(store)
         scoped = [r for r in rules if r["paths"] or r["keywords"]]
-    if not rules and not notes:
+    if not rules and not notes and not store.get("flagged"):
         return
     ctx = [f"[never-say-it-twice] This project has {len(rules)} remembered rule(s). Rules that apply everywhere "
            f"are in CLAUDE.md; {len(scoped)} scoped rule(s) are shown when you work in their files or tasks. "
            "When the person states a decision or convention, it is saved automatically. "
            "If the plugin blocks an action, do not work around it: tell the person why and ask."]
     ctx += notes
+    # stale CLAUDE.md lines found in earlier sessions: Claude must hear it again, the person not
+    ctx += [n for n in store.get("flagged", {}).values() if isinstance(n, str) and n.startswith("CLAUDE.md") and n not in notes]
     emit("SessionStart", "\n".join(ctx),
          f"never-say-it-twice: {len(rules)} rule(s)" + (f"; {len(notes)} change(s): " + " | ".join(notes)[:600] if notes else ""))
 
@@ -1409,10 +1420,28 @@ def shell_writes(cmd, root):
             continue
         if tok[0] == "git" and len(tok) > 1 and tok[1] in SHELL_READ_GIT:
             continue
-        if tok[0] == "sed" and not any(t.startswith("-i") or t == "--in-place" for t in tok):
-            continue
-        for t in tok[1:]:
-            add(t)
+        if tok[0] == "git" and len(tok) > 1 and tok[1] in ("rm", "mv"):
+            tok = tok[1:]
+        name = os.path.basename(tok[0])
+        in_place = any(t.startswith("-i") or t == "--in-place" for t in tok)
+        fixes = any(t in ("--fix", "--write", "-w", "--in-place", "-i") for t in tok[1:])
+        args = [t for t in tok[1:] if not t.startswith("-")]
+        if name in ("rm", "mv", "touch", "tee", "truncate", "unlink", "shred", "rmdir", "mkdir", "chmod", "patch") \
+                or (name in ("sed", "gsed", "perl") and in_place):
+            for t in args:
+                add(t)
+        elif name in ("cp", "ln", "install", "rsync") and args:
+            add(args[-1])  # the destination; the sources are only read
+        elif name == "dd":
+            for t in tok:
+                if t.startswith("of="):
+                    add(t[3:])
+        elif fixes and name in ("prettier", "eslint", "black", "ruff", "gofmt", "rustfmt", "npx", "pnpm", "yarn", "bunx"):
+            for t in args:
+                if looks_like_path(t):
+                    add(t)
+        # any other command (node, npx prisma generate --schema x, jest, python script.py) only reads the
+        # paths it is given; counting them as writes blocked harmless builds in a rehearsal
     return out
 
 
@@ -1548,7 +1577,10 @@ def hook_post_tool_failure(inp, root):
 FAILED_OUTPUT = re.compile(
     r"(?im)(command not found|: No such file or directory|^Traceback \(most recent call last\)|"
     r"^\w*(?:ModuleNotFound|Import|Syntax|Name)Error\b|^npm ERR!|^fatal: |^error(?:\[\w+\])?: |"
-    r"^E\s+\w+Error|=+ .*\b\d+ (?:failed|errors?)\b.* =+$|is not recognized as an internal or external command)")
+    r"^E\s+\w+Error|=+ .*\b\d+ (?:failed|errors?)\b.* =+$|is not recognized as an internal or external command|"
+    # JS: jest/vitest summaries, mocha, nx, tsc, pnpm, node
+    r"^\s*Test (?:Suites|Files):.*\b\d+ failed|^\s*Tests:.*\b\d+ failed|^\s*\d+ failing\b|"
+    r"Running targets? .* failed|\berror TS\d+:|^\s*ERR_PNPM_|^Error: Cannot find module|^\s*FAIL\s+\S+\.(?:[jt]sx?|mjs)\b)")
 
 
 def tool_output(resp):
