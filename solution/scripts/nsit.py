@@ -1363,6 +1363,10 @@ def start_capture_job(root, inp, prompt, previous):
         log(root, f"could not start capture job: {e!r}")
 
 
+AGREE = re.compile(r"^\s*(ok(ay)?|k|yes|yep|yeah|yup|sure|agreed|deal|perfect|great|lgtm|sounds good|do it|go ahead|"
+                   r"go for it|let'?s do (it|that)|👍|\+1)\s*[.!]*\s*$", re.I)
+
+
 def hook_user_prompt(inp, root):
     prompt = inp.get("prompt") or ""
     ctx, msg = drain(root, inp.get("session_id"))  # what a background capture found since the last prompt
@@ -1379,7 +1383,9 @@ def hook_user_prompt(inp, root):
     is_command = prompt.lstrip().startswith("/") and not explicit
     just_saved = set()
     question = prompt.rstrip().endswith("?")
-    if not is_command and (explicit or TRIGGER.search(prompt) or (len(prompt.split()) >= 2 and not question)):
+    # "ok" / "yes" / "sure" is how people agree to a convention Claude proposed; the model tells it from a one-off
+    agrees = bool(AGREE.match(prompt))
+    if not is_command and (explicit or TRIGGER.search(prompt) or agrees or (len(prompt.split()) >= 2 and not question)):
         previous = last_assistant_text(inp.get("transcript_path"))
         if explicit or TRIGGER.search(prompt):
             # sounds like a rule: decide now, so the person sees what was kept right away

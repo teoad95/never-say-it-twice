@@ -374,6 +374,13 @@ class Jobs(Repo):
             nsit.fcntl, nsit.msvcrt = saved
         self.assertGreaterEqual(len(calls), 2)
 
+    def test_short_agreement_is_checked(self):
+        # from a trial: "ok" to a convention Claude proposed was dropped as too short to check
+        for p in ("ok", "Yes!", "sure", "sounds good", "\U0001F44D"):
+            self.assertTrue(nsit.AGREE.match(p), p)
+        for p in ("ok but rename it", "no", "hmm"):
+            self.assertFalse(nsit.AGREE.match(p), p)
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):
