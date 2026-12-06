@@ -800,19 +800,35 @@ def gone_reason(root, tok, cache):
     if m:
         if "scripts" not in cache:
             cache["scripts"] = package_scripts(root)
-        if cache["scripts"] is not None and m.group(2) not in cache["scripts"]:
+        if cache["scripts"] is None:
+            return "the repo has no package.json"
+        if m.group(2) not in cache["scripts"]:
             return f"there is no `{m.group(2)}` script in package.json any more"
         return None
     m = re.match(r"^make\s+([\w.-]+)", tok)
     if m:
         if "targets" not in cache:
             cache["targets"] = make_targets(root)
-        if cache["targets"] is not None and "*" not in cache["targets"] and m.group(1) not in cache["targets"]:
+        if cache["targets"] is None:
+            return "the repo has no Makefile"
+        if "*" not in cache["targets"] and m.group(1) not in cache["targets"]:
             return f"the Makefile has no `{m.group(1)}` target any more"
         return None
     if looks_like_symbol(tok) and not symbol_exists(root, tok.rstrip("()")):
         return f"`{tok}` is no longer in the code"
     return None
+
+
+def missing_commands(root, text, cache=None):
+    """(command, why) for `npm run x` / `make x` in a rule's text that the repo cannot run."""
+    cache = {} if cache is None else cache
+    out = []
+    for tok in re.findall(r"`([^`\n]+)`", text):
+        if re.match(r"^(npm|pnpm|yarn|bun|make)\s", tok.strip()):
+            why = gone_reason(root, tok.strip(), cache)
+            if why:
+                out.append((tok, why))
+    return out
 
 
 def check_claude_md(root, store=None, force=False):
@@ -870,6 +886,9 @@ def check_claude_md(root, store=None, force=False):
             why = gone_reason(root, tok.strip(), cache)
             if why:
                 flag(tok, f"CLAUDE.md line {n} says `{tok}`, but {why}.")
+    for r in (active(store) if store is not None else []):
+        for tok, why in missing_commands(root, r["text"], cache):
+            flag(f"rule#{r['id']}:{tok}", f"Rule #{r['id']} says `{tok}`, but {why}.")
     for key in [k for k in flagged if k not in seen]:
         del flagged[key]  # fixed, or the line is gone: flag it again if it comes back
     if "\n".join(lines) != text:
@@ -1069,6 +1088,12 @@ def apply_actions(root, store, actions, prompt):
                          + (f" Why: {rule['why']}" if rule["why"] else "")
                          + (f" Ends when: {rule['until'].get('text') or rule['until'].get('value')}." if rule.get("until") else ""))
             saved.append(f"#{rule['id']} {rule['text']}")
+            for tok, why in missing_commands(root, rule["text"]):
+                store.setdefault("flagged", {})[f"rule#{rule['id']}:{tok}"] = \
+                    f"Rule #{rule['id']} says `{tok}`, but {why}. The instruction may be stale; check with the person before relying on it."
+                notes.append(f"Careful: rule #{rule['id']} says `{tok}`, but {why}. Tell the person and ask whether "
+                             "the command is right before relying on it.")
+                saved[-1] += f" (but {why})"
     return notes, saved
 
 
@@ -1258,7 +1283,8 @@ def hook_session_start(inp, root):
            "If the plugin blocks an action, do not work around it: tell the person why and ask."]
     ctx += notes
     # stale CLAUDE.md lines found in earlier sessions: Claude must hear it again, the person not
-    ctx += [n for n in store.get("flagged", {}).values() if isinstance(n, str) and n.startswith("CLAUDE.md") and n not in notes]
+    ctx += [n for n in store.get("flagged", {}).values()
+            if isinstance(n, str) and n.startswith(("CLAUDE.md", "Rule #")) and n not in notes]
     emit("SessionStart", "\n".join(ctx),
          f"never-say-it-twice: {len(rules)} rule(s)" + (f"; {len(notes)} change(s): " + " | ".join(notes)[:600] if notes else ""))
 

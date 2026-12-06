@@ -381,6 +381,21 @@ class Jobs(Repo):
         for p in ("ok but rename it", "no", "hmm"):
             self.assertFalse(nsit.AGREE.match(p), p)
 
+    def test_command_that_cannot_run_is_flagged(self):
+        # from a trial: "Run `make migrate` before the tests" was saved as a rule in a repo with no Makefile
+        with nsit.store_txn(self.root) as store:
+            notes, saved = nsit.apply_actions(self.root, store, [{"op": "add", "keywords": ["test"],
+                                                                  "text": "Run `make migrate` before the tests."}], "x")
+        self.assertIn("no Makefile", " ".join(notes))
+        self.assertIn("no Makefile", saved[0])
+        first = self.hook("session-start", source="startup")
+        self.assertNotIn("Makefile", first.get("systemMessage", ""))  # the person was told when it was saved
+        self.assertIn("no Makefile", first["hookSpecificOutput"]["additionalContext"])  # Claude every session
+        with open(os.path.join(self.root, "CLAUDE.md"), "w") as f:
+            f.write("- Run `npm run lint` first.\n")
+        out = self.hook("session-start", source="startup")
+        self.assertIn("no package.json", out["systemMessage"])
+
     def test_blocked_command(self):
         self.add("Use bun, not npm", forbid={"tool": "bash", "command_regex": r"^\s*npm\b"})
         for _ in range(nsit.BLOCK_AFTER):
