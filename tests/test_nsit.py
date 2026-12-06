@@ -236,6 +236,25 @@ class Jobs(Repo):
         self.assertIn("Use bun", md)
         self.assertNotIn("Use npm", md)
 
+    def test_scope_correction_updates_rule_in_place(self):
+        rid = self.add("Views must never use db.session", paths=["frontend/src/login.tsx"])
+        with nsit.store_txn(self.root) as store:
+            notes, _ = nsit.apply_actions(self.root, store, [{
+                "op": "replace", "id": f"#{rid}", "text": "Views must never use db.session",
+                "paths": ["frontend/src/login.tsx", "backend/app/core/config.py"]}], "also config.py")
+        self.assertIn(f"Updated rule #{rid}", notes[0])
+        self.assertEqual(self.rule(rid)["paths"], ["frontend/src/login.tsx", "backend/app/core/config.py"])
+        self.assertEqual(self.rule(rid)["status"], "active")
+        files = os.listdir(os.path.join(self.root, nsit.RULES_DIR))
+        self.assertIn("config.py", self.read(os.path.join(nsit.RULES_DIR, files[0])))  # re-rendered
+
+    def test_plugin_files_cannot_be_hand_edited(self):
+        self.add("Use pnpm")
+        out = self.edit(os.path.join(nsit.STORE_DIR, "memory.json"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("say the correction", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(self.edit(os.path.join(nsit.STORE_DIR, "memory.json"), tool="Read"), {})
+
     def test_failure_is_stored_redacted(self):
         self.hook("post-tool-failure", tool_name="Bash", tool_input={"command": "TOKEN=ghp_" + "b" * 36 + " ./deploy"},
                   error="Exit code 1\nauth failed")
