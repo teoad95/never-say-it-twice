@@ -1,6 +1,23 @@
 {
   "name": "never-say-it-twice",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Gives Claude a project memory: keeps decisions with who/when/why, scopes rules to where they apply, retires stale ones, learns from failures and blocks rules that keep getting broken.",
-  "author": { "name": "teoad95" }
+  "author": { "name": "teoad95" },
+  "userConfig": {
+    "model": {
+      "type": "string",
+      "title": "Model",
+      "description": "Model that turns what you say into rules and failed commands into lessons. haiku is fast and cheap (about 2-4 s, $0.001 per call); sonnet, opus and fable read indirect rules better but are slower and cost more. off: no model calls, only plainly stated rules are kept.",
+      "options": ["haiku", "sonnet", "opus", "fable", "off"],
+      "default": "haiku"
+    },
+    "block_after": {
+      "type": "number",
+      "title": "Breaks before blocking",
+      "description": "How many times a rule can be broken (with a reminder each time) before the plugin blocks the action.",
+      "min": 1,
+      "max": 10,
+      "default": 2
+    }
+  }
 }

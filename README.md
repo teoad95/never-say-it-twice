@@ -60,19 +60,22 @@ Everything stays inside your project, so you can read it, diff it and commit it.
 The plugin makes one kind of network call, and only in two situations: when a prompt looks like it states a rule, and when a failed command is followed by one that might be its fix. Then it runs the local `claude` CLI:
 
 ```
-claude -p --model haiku --tools "" --max-turns 1 --no-session-persistence --strict-mcp-config \
+claude -p --model <Model setting, default haiku> --tools "" --max-turns 1 --no-session-persistence --strict-mcp-config \
   --setting-sources "" --settings '{"disableAllHooks": true}' --output-format json
 ```
 
-This sends the (redacted) prompt or command and error, the list of kept rules, and the repo's folder names to Anthropic, using your Claude login. It costs about $0.001 and takes 2–4 s per call. The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set `NSIT_NO_MODEL=1` to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
+This sends the (redacted) prompt or command and error, the list of kept rules, and the repo's folder names to Anthropic, using your Claude login. It costs about $0.001 and takes about 3–6 s per call with the default Haiku (pick another model in Settings). The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set the Model setting to `off` (or `NSIT_NO_MODEL=1`) to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
 
-## Settings (environment variables)
+## Settings
 
-| Variable | Default | |
+Open `/config` in Claude Code and find **never-say-it-twice**. Claude Code may also ask for these when the plugin is enabled.
+
+| Setting | Default | |
 |---|---|---|
-| `NSIT_BLOCK_AFTER` | `2` | Breaks allowed before a rule starts blocking. |
-| `NSIT_MODEL` | `haiku` | Model for rule extraction and failure lessons. |
-| `NSIT_NO_MODEL` | unset | Turns model calls off. |
+| **Model** | `haiku` | The model that turns what you say into rules and failed commands into lessons. `sonnet`, `opus` or `fable` read indirect rules better but are slower and cost more. `off` makes no model calls and keeps only plainly stated rules and `/remember`. |
+| **Breaks before blocking** | `2` | How many reminded breaks a rule gets before the plugin blocks the action. |
+
+The same can be set with environment variables, which take precedence: `NSIT_MODEL`, `NSIT_BLOCK_AFTER`, and `NSIT_NO_MODEL=1` (same as `off`).
 
 ## Layout
 

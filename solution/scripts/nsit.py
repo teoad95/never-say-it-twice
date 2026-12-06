@@ -35,8 +35,21 @@ STORE_DIR = os.path.join(".claude", PLUGIN)
 RULES_DIR = os.path.join(".claude", "rules", PLUGIN)
 BLOCK_START = "<!-- never-say-it-twice:start -->"
 BLOCK_END = "<!-- never-say-it-twice:end -->"
-BLOCK_AFTER = int(os.environ.get("NSIT_BLOCK_AFTER", "2"))  # breaks before a rule starts blocking
-MODEL = os.environ.get("NSIT_MODEL", "haiku")
+
+
+def setting(env, option, default):
+    """NSIT_* environment variable, else the plugin option the person set in /config, else the default."""
+    for v in (os.environ.get(env), os.environ.get("CLAUDE_PLUGIN_OPTION_" + option)):
+        if v not in (None, ""):
+            return v
+    return default
+
+
+try:
+    BLOCK_AFTER = max(1, int(float(setting("NSIT_BLOCK_AFTER", "BLOCK_AFTER", 2))))  # breaks before blocking
+except ValueError:
+    BLOCK_AFTER = 2
+MODEL = setting("NSIT_MODEL", "MODEL", "haiku")
 FILE_TOOLS = ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit")
 EDIT_TOOLS = ("Edit", "MultiEdit", "NotebookEdit")
 ACTIVE = "active"
@@ -385,7 +398,7 @@ def ask_model(prompt, root, timeout=40):
     The child run has no tools, no hooks, no settings and no MCP servers, and NSIT_CHILD stops
     this plugin from reacting to it, so it cannot recurse.
     """
-    if os.environ.get("NSIT_NO_MODEL"):
+    if os.environ.get("NSIT_NO_MODEL") or MODEL == "off":
         return None
     env = dict(os.environ, NSIT_CHILD="1")
     args = ["claude", "-p", "--model", MODEL, "--tools", "", "--max-turns", "1",
@@ -1045,7 +1058,7 @@ def hook_user_prompt(inp, root):
         res = ask_model(capture_prompt(root, rules_snapshot, text, explicit), root, timeout=45)
         actions = res.get("actions") if isinstance(res, dict) else None
         if actions is None:
-            actions = heuristic_actions(text) if (explicit or os.environ.get("NSIT_NO_MODEL")) else []
+            actions = heuristic_actions(text) if (explicit or os.environ.get("NSIT_NO_MODEL") or MODEL == "off") else []
         if actions:
             with store_txn(root) as store:
                 notes, saved = apply_actions(root, store, actions, text)
