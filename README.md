@@ -6,7 +6,7 @@ You don't run anything. You talk to Claude as usual, and the plugin works throug
 
 ## Demo
 
-**[Watch the 2:27 demo](demo/never-say-it-twice-demo.mp4)** (captions, no sound). It shows real Claude Code sessions on a copy of the [RealWorld Express + Prisma API](https://github.com/gothinkster/node-express-realworld-example-app), with the plugin installed and nothing staged:
+**[Watch the 2:56 demo](demo/never-say-it-twice-demo.mp4)** (captions, no sound). It shows real Claude Code sessions on a copy of the [RealWorld Express + Prisma API](https://github.com/gothinkster/node-express-realworld-example-app), with the plugin installed and nothing staged:
 
 | | What you see |
 |---|---|
