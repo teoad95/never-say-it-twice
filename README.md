@@ -4,10 +4,25 @@ A Claude Code plugin that gives Claude a project memory. It picks up what you ag
 
 You don't run anything. You talk to Claude as usual, and the plugin works through hooks.
 
+## Demo
+
+**[Watch the 2:27 demo](demo/never-say-it-twice-demo.mp4)** (captions, no sound). It shows real Claude Code sessions on a copy of the [RealWorld Express + Prisma API](https://github.com/gothinkster/node-express-realworld-example-app), with the plugin installed and nothing staged:
+
+| | What you see |
+|---|---|
+| 1 | At startup the plugin flags two `CLAUDE.md` lines that point to a script and a folder that no longer exist. A decision said mid-question is kept as two rules, with who decided, when and why. |
+| 2 | Opening a route file brings back the route-file rule. Opening the README brings back nothing. |
+| 3 | A new decision contradicts a line someone wrote in `CLAUDE.md`. The plugin replaces that line, so the two never disagree. |
+| 4 | Claude adds a `console.log` against a rule: a reminder, then a second one, and the third time the edit is blocked. |
+| 5 | `npm run typecheck` fails and Claude finds what works. The plugin keeps the lesson, and the next session goes straight to it. |
+| 6 | A rule that lasts "until the prisma-5 branch is merged" ends by itself at the next session after the merge. |
+| + | A password given with an instruction is kept nowhere: the rule is saved, the password is not. |
+
 ## Install
 
 ```
-/plugin install never-say-it-twice --marketplace teoad95/never-say-it-twice
+/plugin marketplace add teoad95/never-say-it-twice
+/plugin install never-say-it-twice@never-say-it-twice
 ```
 
 Or try it from a clone without installing:
@@ -86,12 +101,13 @@ solution/
   scripts/nsit.py             all the logic; `python3 nsit.py list|show|forget|review|render` works by hand too
   commands/*.md               memory, remember, forget, review
 tests/                        regression tests and the capture check (not part of the installed plugin)
+demo/                         the demo video
 ```
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v          # 21 regression tests, no model calls
+python3 -m unittest discover -s tests -v          # 49 regression tests, no model calls
 python3 tests/capture_eval.py ../some-git-repo    # 22 prompts through the real model: rule or not, add/replace/retire/broken
 ```
 
