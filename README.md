@@ -79,7 +79,15 @@ claude -p --model <Model setting, default haiku> --tools "" --max-turns 1 --no-s
   --setting-sources "" --settings '{"disableAllHooks": true}' --output-format json
 ```
 
-This sends the (redacted) message and Claude's previous answer, or the command and error, the list of kept rules and the repo's file names to Anthropic, using your Claude login. It costs about $0.001 and takes about 3–6 s per call with the default Haiku (pick another model in Settings). The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set the Model setting to `off` (or `NSIT_NO_MODEL=1`) to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
+What each call sends to Anthropic, using your Claude login. The whole prompt goes through the redactor first (see Secrets above):
+
+| When | What is sent |
+|---|---|
+| Checking a message for a decision | Your message, the end of Claude's previous answer, the kept rules, the lines people wrote in `CLAUDE.md`, the repo's folder, file and branch names, and today's date |
+| Judging a fix after a failure | The failed commands with their errors, the command that worked, and the kept rules |
+| `/never-say-it-twice:review` | The lines people wrote in `CLAUDE.md` and the kept rules |
+
+Nothing else leaves your machine: every `git` command the plugin runs is local (it never fetches or pushes), and it makes no other network requests. A call costs about $0.001 and takes about 3–6 s with the default Haiku (pick another model in Settings). The child run has no tools, hooks or MCP servers, and `NSIT_CHILD=1` makes the plugin ignore it, so it can't recurse. Set the Model setting to `off` (or `NSIT_NO_MODEL=1`) to turn model calls off. The plugin then saves only rules phrased plainly ("never…", "always…", "until…") and those given through `/remember`.
 
 ## Settings
 
